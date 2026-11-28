@@ -136,6 +136,38 @@ class TestPyFSRS:
         # card object's due datetime should be later than its last review
         assert card.due >= card.last_review
 
+    def test_review_card_accepts_any_utc_tzinfo(self):
+        from zoneinfo import ZoneInfo
+
+        scheduler = Scheduler(enable_fuzzing=False)
+        review_datetime = datetime(2022, 11, 29, 12, 30, 0, 0, timezone.utc)
+        expected_card, _ = scheduler.review_card(
+            card=Card(card_id=1), rating=Rating.Good, review_datetime=review_datetime
+        )
+
+        # ZoneInfo("UTC") is UTC, so it should be accepted like timezone.utc
+        card, review_log = scheduler.review_card(
+            card=Card(card_id=1),
+            rating=Rating.Good,
+            review_datetime=review_datetime.replace(tzinfo=ZoneInfo("UTC")),
+        )
+
+        assert card == expected_card
+        # stored datetimes are normalized to timezone.utc
+        assert card.due.tzinfo == timezone.utc
+        assert card.last_review.tzinfo == timezone.utc
+        assert review_log.review_datetime.tzinfo == timezone.utc
+
+        # aware datetimes with a non-zero UTC offset are still rejected
+        with pytest.raises(ValueError):
+            scheduler.review_card(
+                card=Card(),
+                rating=Rating.Good,
+                review_datetime=datetime(
+                    2022, 11, 29, 12, 30, 0, 0, ZoneInfo("Europe/Ljubljana")
+                ),
+            )
+
     def test_Card_dict_serialize(self):
         scheduler = Scheduler()
 

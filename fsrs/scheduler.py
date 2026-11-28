@@ -256,10 +256,12 @@ class Scheduler:
             ValueError: If the `review_datetime` argument is not timezone-aware and set to UTC.
         """
 
-        if review_datetime is not None and (
-            (review_datetime.tzinfo is None) or (review_datetime.tzinfo != timezone.utc)
-        ):
-            raise ValueError("datetime must be timezone-aware and set to UTC")
+        if review_datetime is not None:
+            # accept any UTC tzinfo (e.g. timezone.utc, ZoneInfo("UTC"), pytz.utc),
+            # not only the timezone.utc singleton
+            if review_datetime.utcoffset() != timedelta(0):
+                raise ValueError("datetime must be timezone-aware and set to UTC")
+            review_datetime = review_datetime.astimezone(timezone.utc)
 
         card = copy(card)
 

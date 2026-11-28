@@ -3,7 +3,7 @@ import random
 import re
 import sys
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 
 import pytest
 
@@ -137,7 +137,21 @@ class TestPyFSRS:
         assert card.due >= card.last_review
 
     def test_review_card_accepts_any_utc_tzinfo(self):
-        from zoneinfo import ZoneInfo
+        # A UTC tzinfo other than the timezone.utc singleton, such as
+        # ZoneInfo("UTC") or pytz.utc. It compares unequal to timezone.utc,
+        # so the old `tzinfo != timezone.utc` check rejected it.
+        class OtherUTC(tzinfo):
+            def utcoffset(self, dt):
+                return timedelta(0)
+
+            def dst(self, dt):
+                return timedelta(0)
+
+            def tzname(self, dt):
+                return "UTC"
+
+        other_utc = OtherUTC()
+        assert other_utc != timezone.utc
 
         scheduler = Scheduler(enable_fuzzing=False)
         review_datetime = datetime(2022, 11, 29, 12, 30, 0, 0, timezone.utc)
@@ -145,18 +159,17 @@ class TestPyFSRS:
             card=Card(card_id=1), rating=Rating.Good, review_datetime=review_datetime
         )
 
-        # ZoneInfo("UTC") is UTC, so it should be accepted like timezone.utc
         card, review_log = scheduler.review_card(
             card=Card(card_id=1),
             rating=Rating.Good,
-            review_datetime=review_datetime.replace(tzinfo=ZoneInfo("UTC")),
+            review_datetime=review_datetime.replace(tzinfo=other_utc),
         )
 
         assert card == expected_card
         # stored datetimes are normalized to timezone.utc
-        assert card.due.tzinfo == timezone.utc
-        assert card.last_review.tzinfo == timezone.utc
-        assert review_log.review_datetime.tzinfo == timezone.utc
+        assert card.due.tzinfo is timezone.utc
+        assert card.last_review.tzinfo is timezone.utc
+        assert review_log.review_datetime.tzinfo is timezone.utc
 
         # aware datetimes with a non-zero UTC offset are still rejected
         with pytest.raises(ValueError):
@@ -164,7 +177,7 @@ class TestPyFSRS:
                 card=Card(),
                 rating=Rating.Good,
                 review_datetime=datetime(
-                    2022, 11, 29, 12, 30, 0, 0, ZoneInfo("Europe/Ljubljana")
+                    2022, 11, 29, 12, 30, 0, 0, timezone(timedelta(hours=1))
                 ),
             )
 

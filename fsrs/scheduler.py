@@ -132,8 +132,8 @@ class SchedulerDict(TypedDict):
 
     parameters: list[float]
     desired_retention: float
-    learning_steps: list[int]
-    relearning_steps: list[int]
+    learning_steps: list[int | float]
+    relearning_steps: list[int | float]
     maximum_interval: int
     enable_fuzzing: bool
 
@@ -567,17 +567,15 @@ class Scheduler:
             SchedulerDict: A dictionary representation of the Scheduler object.
         """
 
+        def step_seconds(step: timedelta) -> int | float:
+            seconds = step.total_seconds()
+            return seconds if step.microseconds else int(seconds)
+
         return {
             "parameters": list(self.parameters),
             "desired_retention": self.desired_retention,
-            "learning_steps": [
-                int(learning_step.total_seconds())
-                for learning_step in self.learning_steps
-            ],
-            "relearning_steps": [
-                int(relearning_step.total_seconds())
-                for relearning_step in self.relearning_steps
-            ],
+            "learning_steps": [step_seconds(step) for step in self.learning_steps],
+            "relearning_steps": [step_seconds(step) for step in self.relearning_steps],
             "maximum_interval": self.maximum_interval,
             "enable_fuzzing": self.enable_fuzzing,
         }

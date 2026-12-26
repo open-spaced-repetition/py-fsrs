@@ -346,6 +346,17 @@ class TestPyFSRS:
         assert scheduler == copied_scheduler
         assert scheduler.to_json() == copied_scheduler.to_json()
 
+    def test_scheduler_preserves_fractional_steps(self):
+        scheduler = Scheduler(
+            learning_steps=[timedelta(milliseconds=500), timedelta(minutes=1)],
+            relearning_steps=[timedelta(seconds=2, microseconds=250000)],
+        )
+
+        serialized = scheduler.to_dict()
+        assert type(serialized["learning_steps"][1]) is int
+        assert Scheduler.from_dict(serialized) == scheduler
+        assert Scheduler.from_json(scheduler.to_json()) == scheduler
+
     def test_custom_scheduler_args(self):
         scheduler = Scheduler(
             desired_retention=0.9,

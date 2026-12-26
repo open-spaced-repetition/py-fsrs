@@ -474,6 +474,11 @@ try:
             num_easy = len(easy_reviews_df)
 
             num_recall = num_hard + num_good + num_easy
+            if num_recall == 0:
+                raise ValueError(
+                    "Computing optimal retention requires at least one review rated "
+                    "Hard, Good, or Easy after a card's first review."
+                )
 
             prob_hard = num_hard / num_recall
             prob_good = num_good / num_recall

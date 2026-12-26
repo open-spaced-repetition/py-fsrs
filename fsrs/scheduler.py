@@ -132,8 +132,8 @@ class SchedulerDict(TypedDict):
 
     parameters: list[float]
     desired_retention: float
-    learning_steps: list[int | float]
-    relearning_steps: list[int | float]
+    learning_steps: list[int] | list[int | float]
+    relearning_steps: list[int] | list[int | float]
     maximum_interval: int
     enable_fuzzing: bool
 

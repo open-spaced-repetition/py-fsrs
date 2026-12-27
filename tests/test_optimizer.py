@@ -131,7 +131,7 @@ class TestOptimizer:
 
         review_logs = get_revlogs()
 
-        # if there are fewer than 512 reviews to predict, then the parameters returned are the starting parameters
+        # with fewer than 512 reviews to predict, the starting parameters are returned
         few_revlogs = review_logs[0:500]
 
         optimizer = Optimizer(few_revlogs)

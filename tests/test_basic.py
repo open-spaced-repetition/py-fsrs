@@ -1287,8 +1287,9 @@ class TestPyFSRS:
 
 START = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
 
-# computed with fsrs-rs 7.0.0 and its default parameters: (rating, days since the last review) followed by
-# (stability, stability_fast, difficulty, interval at 90% retention, retrievability after 1.5 days)
+# computed with fsrs-rs 7.0.0 and its default parameters:
+# (rating, days since the last review), (stability, stability_fast, difficulty,
+# interval at 90% retention, retrievability after 1.5 days)
 # fmt: off
 REFERENCE_HISTORIES = [
     [

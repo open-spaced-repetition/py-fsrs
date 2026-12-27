@@ -50,7 +50,7 @@ class Card:
         difficulty: Core mathematical parameter used for future scheduling.
         due: The date and time when the card is due next.
         last_review: The date and time of the card's last review.
-        stability_fast: The second, faster stability or None if the card is new or was last reviewed with FSRS-6.
+        stability_fast: The fast stability or None if new or last reviewed with FSRS-6.
     """
 
     card_id: int

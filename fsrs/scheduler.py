@@ -490,7 +490,7 @@ class Scheduler:
         self, *, card: Card, rating: Rating, review_datetime: datetime
     ) -> None:
         """
-        Updates the card's stabilities and difficulty in place, before its state and last review change.
+        Updates the card's stabilities and difficulty in place.
         """
 
         if card.stability is None or card.difficulty is None:

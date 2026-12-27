@@ -33,8 +33,7 @@ try:
     from torch import Tensor
     from tqdm import tqdm
 
-    # The training recipe is the one of fsrs-rs, the reference implementation: NAdam with a cosine learning rate and
-    # a pull towards the default parameters, over a fixed number of steps
+    # same training recipe as fsrs-rs
 
     # hyper parameters
     num_epochs = 9  # at most, for collections with few batches
@@ -44,12 +43,10 @@ try:
     beta_1 = 0.7
     beta_2 = 0.98
     weight_decay = 8e-4
-    max_seq_len = (
-        1024  # up to the first 1024 reviews of each card are used for optimization
-    )
+    max_seq_len = 1024  # only the first reviews of each card are used
     min_predictions = 512  # with fewer, the default parameters are returned
 
-    # how much each parameter varies between users: the less it does, the stronger the pull to its default value
+    # variation between users: the smaller, the stronger the pull to the default
     # fmt: off
     PARAMETERS_STDDEV = (
         9999.0, 9999.0, 9999.0, 9999.0,
@@ -72,7 +69,7 @@ try:
         again: Tensor,
     ) -> Tensor:
         """
-        Computes the next stabilities from the 8 parameters w of one of the two stabilities.
+        Computes the next slow or fast stabilities, given their 8 parameters.
         """
 
         forgetting = 1 - retrievability
@@ -96,16 +93,16 @@ try:
 
         Args:
             parameters: The parameters.
-            elapsed_days: The days since the previous review, with shape (reviews, cards).
-            ratings: The ratings, with the same shape.
+            elapsed_days: Days since the previous review, shape (reviews, cards).
+            ratings: The ratings, same shape.
 
         Returns:
-            Tensor: The retrievabilities, with the same shape. The first review of a card has nothing to predict: 1.
+            Tensor: The retrievabilities, same shape. They are 1 for first reviews.
         """
 
         w = parameters.unbind()
 
-        # everything that doesn't depend on the memory states is computed once, for all reviews
+        # computed once, as it doesn't depend on the memory states
         again, hard, easy = (
             ratings == rating for rating in (Rating.Again, Rating.Hard, Rating.Easy)
         )
@@ -187,7 +184,7 @@ try:
     @dataclass
     class _Batch:
         """
-        The review histories of some cards, padded to the same length. All tensors have the shape (reviews, cards).
+        The padded review histories of some cards, with shape (reviews, cards).
         """
 
         elapsed_days: Tensor
@@ -281,7 +278,7 @@ try:
 
         def _batches(self, *, recency_weights: bool) -> list[_Batch]:
             """
-            Groups the cards into batches of similar history length with about mini_batch_size predictions each.
+            Groups cards of similar history length into batches.
             """
 
             histories = [
@@ -290,7 +287,7 @@ try:
                 if len(history) > 1
             ]
 
-            # every review except a card's first is predicted, in the order of review time
+            # all reviews except first ones are predicted, ordered by time
             reviews = sorted(
                 (history[i][0][0], card_index, i)
                 for card_index, history in enumerate(histories)
@@ -358,7 +355,7 @@ try:
             self, *, parameters: tuple[float, ...] | list[float]
         ) -> float:
             """
-            Computes the current average loss over all review logs, without recency weights.
+            Computes the average loss over all review logs, unweighted.
             """
 
             batches = self._batches(recency_weights=False)

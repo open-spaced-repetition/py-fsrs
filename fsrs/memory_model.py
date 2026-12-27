@@ -2,10 +2,10 @@
 fsrs.memory_model
 ---------
 
-This module defines the FSRS-7 memory model: how a review changes what is known about a card, and how that is forgotten.
+This module defines the FSRS-7 memory model.
 
-It is a port of model_v7.rs in https://github.com/open-spaced-repetition/fsrs-rs, the reference implementation.
-FSRS-7 tracks two stabilities per card, a slow and a fast one, and measures time in fractional days.
+It is a port of model_v7.rs in https://github.com/open-spaced-repetition/fsrs-rs.
+Cards have a slow and a fast stability, and time is measured in fractional days.
 """
 
 from __future__ import annotations
@@ -58,7 +58,7 @@ STABILITY_MAX = 36500.0
 DIFFICULTY_MIN = 1.0
 DIFFICULTY_MAX = 10.0
 
-# the fast stability of a new card, and the most it can be after a lapse, relative to the slow one
+# fast stability of a new card and its maximum after a lapse, relative to the slow one
 FAST_STABILITY_RATIO = 0.8
 
 # fmt: off
@@ -115,9 +115,9 @@ def _forgetting_curve(
     w: Sequence[float], state: MemoryState
 ) -> Callable[[float], float]:
     """
-    Returns the card's retrievability as a function of the (fractional) days since its last review.
+    Returns the card's retrievability as a function of the days since its last review.
 
-    It is a weighted average of a fast and a slow power curve. It strictly decreases over time.
+    It is a weighted average of two power curves and strictly decreases over time.
     """
 
     stability, stability_fast, difficulty = state
@@ -150,9 +150,9 @@ def retrievability(
 
 def interval(w: Sequence[float], state: MemoryState, desired_retention: float) -> float:
     """
-    Returns the (fractional) days until the card's retrievability falls to the desired retention.
+    Returns the days until the retrievability falls to the desired retention.
 
-    The curve can't be inverted, so this bisects on the logarithm of time between a second and STABILITY_MAX.
+    The curve can't be inverted, so this bisects on the logarithm of time.
     """
 
     curve = _forgetting_curve(w, _clamp_state(state))
@@ -224,7 +224,7 @@ def _next_difficulty(
 ) -> float:
     delta_difficulty = -w[6] * (rating - 3)
     if rating == Rating.Again:
-        # forgetting says less about a card's difficulty if it was likely to be forgotten
+        # forgetting says less about difficulty if it was to be expected
         delta_difficulty *= retrievability + 0.1
 
     damped_difficulty = difficulty + (10 - difficulty) * delta_difficulty / 9

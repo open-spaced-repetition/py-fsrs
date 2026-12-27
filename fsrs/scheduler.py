@@ -567,15 +567,15 @@ class Scheduler:
             SchedulerDict: A dictionary representation of the Scheduler object.
         """
 
-        def step_seconds(step: timedelta) -> int | float:
+        def _step_seconds(step: timedelta) -> int | float:
             seconds = step.total_seconds()
             return seconds if step.microseconds else int(seconds)
 
         return {
             "parameters": list(self.parameters),
             "desired_retention": self.desired_retention,
-            "learning_steps": [step_seconds(step) for step in self.learning_steps],
-            "relearning_steps": [step_seconds(step) for step in self.relearning_steps],
+            "learning_steps": [_step_seconds(step) for step in self.learning_steps],
+            "relearning_steps": [_step_seconds(step) for step in self.relearning_steps],
             "maximum_interval": self.maximum_interval,
             "enable_fuzzing": self.enable_fuzzing,
         }

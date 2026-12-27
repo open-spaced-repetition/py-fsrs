@@ -7,44 +7,217 @@ This module defines the optional Optimizer class.
 
 import math
 from copy import deepcopy
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from itertools import pairwise
 from random import Random
 from statistics import mean
 
 from fsrs.card import Card
-from fsrs.review_log import Rating, ReviewLog
-from fsrs.scheduler import (
+from fsrs.memory_model import (
     DEFAULT_PARAMETERS,
+    DIFFICULTY_MAX,
+    DIFFICULTY_MIN,
+    FAST_STABILITY_RATIO,
     LOWER_BOUNDS_PARAMETERS,
+    STABILITY_MAX,
+    STABILITY_MIN,
     UPPER_BOUNDS_PARAMETERS,
-    Scheduler,
 )
+from fsrs.review_log import Rating, ReviewLog
+from fsrs.scheduler import Scheduler
 
 try:
     import pandas as pd
     import torch
-    from torch import optim
-    from torch.nn import BCELoss
+    from torch import Tensor
     from tqdm import tqdm
 
-    # weight clipping
-    LOWER_BOUNDS_PARAMETERS_TENSORS = torch.tensor(
-        LOWER_BOUNDS_PARAMETERS,
-        dtype=torch.float64,
-    )
-
-    UPPER_BOUNDS_PARAMETERS_TENSORS = torch.tensor(
-        UPPER_BOUNDS_PARAMETERS,
-        dtype=torch.float64,
-    )
+    # The training recipe is the one of fsrs-rs, the reference implementation: NAdam with a cosine learning rate and
+    # a pull towards the default parameters, over a fixed number of steps
 
     # hyper parameters
-    num_epochs = 5
-    mini_batch_size = 512
-    learning_rate = 4e-2
+    num_epochs = 9  # at most, for collections with few batches
+    max_steps = 400
+    mini_batch_size = 192  # predictions per step
+    learning_rate = 2.4e-2
+    beta_1 = 0.7
+    beta_2 = 0.98
+    weight_decay = 8e-4
     max_seq_len = (
-        64  # up to the first 64 reviews of each card are used for optimization
+        1024  # up to the first 1024 reviews of each card are used for optimization
     )
+    min_predictions = 512  # with fewer, the default parameters are returned
+
+    # how much each parameter varies between users: the less it does, the stronger the pull to its default value
+    # fmt: off
+    PARAMETERS_STDDEV = (
+        9999.0, 9999.0, 9999.0, 9999.0,
+        0.523, 0.2528, 0.4329,
+        0.2966, 0.2139, 0.2889, 0.1862, 0.175, 0.3812, 0.3013, 0.9104,
+        0.3234, 0.2448, 0.3273, 0.1842, 0.1735, 0.4608, 0.311, 0.864,
+        0.0418, 0.2596, 0.0798, 0.0682, 0.1282, 0.1397, 0.1407, 0.1489, 0.2, 0.15, 0.15,
+    )
+    # fmt: on
+
+    def _tensor(values) -> Tensor:
+        return torch.tensor(values, dtype=torch.float64)
+
+    def _next_stability(
+        w: tuple[Tensor, ...],
+        *,
+        stability: Tensor,
+        retrievability: Tensor,
+        growth: Tensor,
+        again: Tensor,
+    ) -> Tensor:
+        """
+        Computes the next stabilities from the 8 parameters w of one of the two stabilities.
+        """
+
+        forgetting = 1 - retrievability
+        forget_stability = torch.minimum(
+            stability,
+            w[3] * ((stability + 1) ** w[4] - 1) * torch.exp(forgetting * w[5]),
+        )
+        recall_stability = stability * (
+            1 + growth * stability ** -w[1] * torch.expm1(forgetting * w[2])
+        )
+
+        return torch.where(
+            again, forget_stability, torch.maximum(forget_stability, recall_stability)
+        )
+
+    def _predict(parameters: Tensor, elapsed_days: Tensor, ratings: Tensor) -> Tensor:
+        """
+        Predicts the retrievability of each card at each of its reviews.
+
+        This is the memory model of fsrs.memory_model for many cards at once.
+
+        Args:
+            parameters: The parameters.
+            elapsed_days: The days since the previous review, with shape (reviews, cards).
+            ratings: The ratings, with the same shape.
+
+        Returns:
+            Tensor: The retrievabilities, with the same shape. The first review of a card has nothing to predict: 1.
+        """
+
+        w = parameters.unbind()
+
+        # everything that doesn't depend on the memory states is computed once, for all reviews
+        again, hard, easy = (
+            ratings == rating for rating in (Rating.Again, Rating.Hard, Rating.Easy)
+        )
+        slow_growth, fast_growth = (
+            torch.exp(w[start] - 1.5)
+            * torch.where(hard, w[start + 6], 1.0)
+            * torch.where(easy, w[start + 7], 1.0)
+            for start in (7, 15)
+        )
+        difficulty_change = -w[6] * (ratings - 3) / 9
+        easy_difficulty = w[4] - torch.exp(w[5] * 3) + 1
+        slow_decay = -w[24].clamp(0.01, 0.95)
+        slow_factor = w[26] ** (1 / slow_decay) - 1
+        log_fast_base = torch.log(w[25])
+
+        stability = parameters[ratings[0] - 1]
+        stability_fast = (FAST_STABILITY_RATIO * stability).clamp(
+            STABILITY_MIN, STABILITY_MAX
+        )
+        stability = stability.clamp(STABILITY_MIN, STABILITY_MAX)
+        difficulty = (w[4] - torch.exp(w[5] * (ratings[0] - 1)) + 1).clamp(
+            DIFFICULTY_MIN, DIFFICULTY_MAX
+        )
+
+        predictions = [torch.ones_like(elapsed_days[0])]
+
+        for i in range(1, len(ratings)):
+            # the forgetting curve
+            fast_decay = -(w[23] * stability_fast ** (w[33] - 0.3)).clamp(0.01, 0.95)
+            fast_factor = torch.expm1((log_fast_base / fast_decay).clamp(max=60.0))
+            fast = (1 + fast_factor * elapsed_days[i] / stability_fast) ** fast_decay
+
+            factor = slow_factor * torch.exp((difficulty - 5) * (w[32] - 0.3))
+            slow = (1 + factor * elapsed_days[i] / stability) ** slow_decay
+
+            fast_weight = w[27] * stability_fast ** -w[29]
+            slow_weight = (
+                w[28] * stability ** w[30] * torch.exp((difficulty - 5) * (w[31] - 0.5))
+            )
+            retrievability = (fast_weight * fast + slow_weight * slow) / (
+                fast_weight + slow_weight
+            ) * (1 - 2e-5) + 1e-5
+            predictions.append(retrievability)
+
+            # the next memory states
+            stability = _next_stability(
+                w[7:15],
+                stability=stability,
+                retrievability=retrievability,
+                growth=slow_growth[i] * (11 - difficulty),
+                again=again[i],
+            ).clamp(STABILITY_MIN, STABILITY_MAX)
+
+            stability_fast = _next_stability(
+                w[15:23],
+                stability=stability_fast,
+                retrievability=fast,
+                growth=fast_growth[i] * (11 - difficulty),
+                again=again[i],
+            )
+            stability_fast = torch.where(
+                again[i],
+                torch.minimum(stability_fast, FAST_STABILITY_RATIO * stability),
+                stability_fast,
+            ).clamp(STABILITY_MIN, STABILITY_MAX)
+
+            change = torch.where(
+                again[i],
+                difficulty_change[i] * (retrievability + 0.1),
+                difficulty_change[i],
+            )
+            difficulty = (
+                0.01 * easy_difficulty
+                + 0.99 * (difficulty + (10 - difficulty) * change)
+            ).clamp(DIFFICULTY_MIN, DIFFICULTY_MAX)
+
+        return torch.stack(predictions)
+
+    @dataclass
+    class _Batch:
+        """
+        The review histories of some cards, padded to the same length. All tensors have the shape (reviews, cards).
+        """
+
+        elapsed_days: Tensor
+        ratings: Tensor
+        recalled: Tensor
+        weights: Tensor  # 0 for first reviews and padding, which are not predicted
+
+        def loss(self, parameters: Tensor) -> Tensor:
+            """
+            Computes the weighted sum of the binary cross-entropies.
+            """
+
+            predictions = _predict(parameters, self.elapsed_days, self.ratings)
+            losses = torch.where(
+                self.recalled,
+                -torch.log(predictions),
+                -torch.log((1 - predictions).clamp(min=1e-12)),
+            )
+
+            return (losses * self.weights).sum()
+
+    def _clamp_parameters(params: Tensor) -> Tensor:
+        params = params.clamp(
+            _tensor(LOWER_BOUNDS_PARAMETERS), _tensor(UPPER_BOUNDS_PARAMETERS)
+        )
+        # a better first rating never means a lower initial stability
+        params[:4] = params[:4].cummax(dim=0).values
+        params[26] = torch.maximum(params[26], params[25])
+
+        return params
 
     class Optimizer:
         """
@@ -106,52 +279,94 @@ try:
             # format the ReviewLog data for optimization
             self._revlogs_train = _format_revlogs()
 
-        def _compute_batch_loss(self, *, parameters: list[float]) -> float:
+        def _batches(self, *, recency_weights: bool) -> list[_Batch]:
             """
-            Computes the current total loss for the entire batch of review logs.
+            Groups the cards into batches of similar history length with about mini_batch_size predictions each.
             """
 
-            card_ids = list(self._revlogs_train.keys())
-            params = torch.tensor(parameters, dtype=torch.float64)
-            loss_fn = BCELoss()
-            scheduler = Scheduler(parameters=params)
-            step_losses = []
+            histories = [
+                history[:max_seq_len]
+                for history in self._revlogs_train.values()
+                if len(history) > 1
+            ]
 
-            for card_id in card_ids:
-                card_review_history = self._revlogs_train[card_id][:max_seq_len]
+            # every review except a card's first is predicted, in the order of review time
+            reviews = sorted(
+                (history[i][0][0], card_index, i)
+                for card_index, history in enumerate(histories)
+                for i in range(1, len(history))
+            )
+            # recent reviews say more about the user's memory today
+            weights = {
+                (card_index, i): (
+                    0.0667 + 0.9333 * (position / len(reviews)) ** 11.25
+                    if recency_weights
+                    else 1.0
+                )
+                for position, (_, card_index, i) in enumerate(reviews)
+            }
 
-                for i in range(len(card_review_history)):
-                    review = card_review_history[i]
+            groups: list[list[int]] = []
+            predictions = 0
+            for card_index in sorted(
+                range(len(histories)), key=lambda index: len(histories[index])
+            ):
+                card_predictions = len(histories[card_index]) - 1
+                if not groups or predictions + card_predictions > mini_batch_size:
+                    groups.append([])
+                    predictions = 0
+                groups[-1].append(card_index)
+                predictions += card_predictions
 
-                    x_date = review[0][0]
-                    y_retrievability = review[1]
-                    u_rating = review[0][1]
+            batches = []
+            for group in groups:
+                shape = (max(len(histories[index]) for index in group), len(group))
+                elapsed_days = torch.zeros(shape, dtype=torch.float64)
+                ratings = torch.full(shape, int(Rating.Good))
+                batch_weights = torch.zeros(shape, dtype=torch.float64)
 
-                    if i == 0:
-                        card = Card(card_id=card_id, due=x_date)
+                for column, card_index in enumerate(group):
+                    history = histories[card_index]
+                    dates = [review[0][0] for review in history]
+                    length = len(history)
 
-                    y_pred_retrievability = scheduler.get_card_retrievability(
-                        card=card, current_datetime=x_date
+                    ratings[:length, column] = torch.tensor(
+                        [int(review[0][1]) for review in history]
                     )
-                    y_retrievability = torch.tensor(
-                        y_retrievability, dtype=torch.float64
+                    elapsed_days[1:length, column] = _tensor(
+                        [
+                            (date - previous) / timedelta(days=1)
+                            for previous, date in pairwise(dates)
+                        ]
+                    )
+                    batch_weights[1:length, column] = _tensor(
+                        [weights[card_index, i] for i in range(1, length)]
                     )
 
-                    if card.last_review and (x_date - card.last_review).days > 0:
-                        step_loss = loss_fn(y_pred_retrievability, y_retrievability)
-                        step_losses.append(step_loss)
-
-                    card, _ = scheduler.review_card(
-                        card=card,
-                        rating=u_rating,
-                        review_datetime=x_date,
-                        review_duration=None,
+                batches.append(
+                    _Batch(
+                        elapsed_days=elapsed_days,
+                        ratings=ratings,
+                        recalled=ratings != Rating.Again,
+                        weights=batch_weights,
                     )
+                )
 
-            batch_loss = torch.sum(torch.stack(step_losses))
-            batch_loss = batch_loss.item() / len(step_losses)
+            return batches
 
-            return batch_loss
+        def _compute_batch_loss(
+            self, *, parameters: tuple[float, ...] | list[float]
+        ) -> float:
+            """
+            Computes the current average loss over all review logs, without recency weights.
+            """
+
+            batches = self._batches(recency_weights=False)
+
+            with torch.no_grad():
+                loss = sum(batch.loss(_tensor(parameters)).item() for batch in batches)
+
+            return loss / sum(batch.weights.sum().item() for batch in batches)
 
         def compute_optimal_parameters(self, verbose: bool = False) -> list[float]:
             """
@@ -159,210 +374,77 @@ try:
 
             High level explanation of optimization:
             ---------------------------------------
-            FSRS is a many-to-many sequence model where the "State" at each step is a Card object at a given point in time,
+            FSRS is a many-to-many sequence model where the "State" at each step is the memory state of a card at a given point in time,
             the input is the time of the review and the output is the predicted retrievability of the card at the time of review.
 
             Each card's review history can be thought of as a sequence, each review as a step and each collection of card review histories
             as a batch.
 
-            The loss is computed by comparing the predicted retrievability of the Card at each step with whether the Card was actually
-            sucessfully recalled or not (0/1).
+            The loss is computed by comparing the predicted retrievability of the card at each step with whether the card was actually
+            sucessfully recalled or not (0/1). Same-day reviews count too and recent reviews count more.
 
-            Finally, the card objects at each step in their sequences are updated using the current parameters of the Scheduler
-            as well as the rating given to that card by the user. The parameters of the Scheduler is what is being optimized.
+            The memory states are updated using the current parameters as well as the rating given to that card by the user.
+            The parameters are what is being optimized. They are pulled towards the default parameters, so that they only move as far
+            as the review logs justify.
             """
 
-            def _num_reviews() -> int:
-                """
-                Computes how many Review-state reviews there are in the dataset.
-                Only the loss from Review-state reviews count for optimization and their number must
-                be computed in advance to properly initialize the Cosine Annealing learning rate scheduler.
-                """
+            batches = self._batches(recency_weights=True)
+            num_predictions = sum(
+                int((batch.weights > 0).sum().item()) for batch in batches
+            )
 
-                scheduler = Scheduler()
-                num_reviews = 0
-                # iterate through the card review histories
-                card_ids = list(self._revlogs_train.keys())
-                for card_id in card_ids:
-                    card_review_history = self._revlogs_train[card_id][:max_seq_len]
-
-                    # iterate through the current Card's review history
-                    for i in range(len(card_review_history)):
-                        review = card_review_history[i]
-
-                        review_datetime = review[0][0]
-                        rating = review[0][1]
-
-                        # if this is the first review, create the Card object
-                        if i == 0:
-                            card = Card(card_id=card_id, due=review_datetime)
-
-                        # only non-same-day reviews count
-                        if (
-                            card.last_review
-                            and (review_datetime - card.last_review).days > 0
-                        ):
-                            num_reviews += 1
-
-                        card, _ = scheduler.review_card(
-                            card=card,
-                            rating=rating,
-                            review_datetime=review_datetime,
-                            review_duration=None,
-                        )
-
-                return num_reviews
-
-            def _update_parameters(
-                *,
-                step_losses: list,
-                adam_optimizer: torch.optim.Adam,
-                params: torch.Tensor,
-                lr_scheduler: torch.optim.lr_scheduler.CosineAnnealingLR,
-            ) -> None:
-                """
-                Computes and updates the current FSRS parameters based on the step losses. Also updates the learning rate scheduler.
-                """
-
-                # Backpropagate through the loss
-                mini_batch_loss = torch.sum(torch.stack(step_losses))
-                adam_optimizer.zero_grad()  # clear previous gradients
-                mini_batch_loss.backward()  # compute gradients
-                adam_optimizer.step()  # Update parameters
-
-                # clamp the weights in place without modifying the computational graph
-                with torch.no_grad():
-                    params.clamp_(
-                        min=LOWER_BOUNDS_PARAMETERS_TENSORS,
-                        max=UPPER_BOUNDS_PARAMETERS_TENSORS,
-                    )
-
-                # update the learning rate
-                lr_scheduler.step()
+            if num_predictions < min_predictions:
+                return list(DEFAULT_PARAMETERS)
 
             # set local random seed for reproducibility
             rng = Random(42)
 
-            card_ids = list(self._revlogs_train.keys())
+            initial_params = _tensor(DEFAULT_PARAMETERS)
+            params = initial_params.clone()
+            anchor = weight_decay / _tensor(PARAMETERS_STDDEV) ** 2
+            momentum = torch.zeros_like(params)
+            variance = torch.zeros_like(params)
 
-            num_reviews = _num_reviews()
+            num_steps = min(max_steps, len(batches) * num_epochs)
+            order: list[int] = []
 
-            if num_reviews < mini_batch_size:
-                return list(DEFAULT_PARAMETERS)
-
-            # Define FSRS Scheduler parameters as torch tensors with gradients
-            params = torch.tensor(
-                DEFAULT_PARAMETERS, requires_grad=True, dtype=torch.float64
-            )
-
-            loss_fn = BCELoss()
-            adam_optimizer = optim.Adam([params], lr=learning_rate)
-            lr_scheduler = optim.lr_scheduler.CosineAnnealingLR(
-                optimizer=adam_optimizer,
-                T_max=math.ceil(num_reviews / mini_batch_size) * num_epochs,
-            )
-
-            best_params = None
-            best_loss = math.inf
-            # iterate through the epochs
-            for _ in tqdm(
-                range(num_epochs),
+            for step in tqdm(
+                range(1, num_steps + 1),
                 desc="Optimizing",
-                unit="epoch",
+                unit="step",
                 disable=(not verbose),
             ):
-                # randomly shuffle the order of which Card's review histories get computed first
-                # at the beginning of each new epoch
-                rng.shuffle(card_ids)
+                # go through the batches in a new random order in each epoch
+                if not order:
+                    order = list(range(len(batches)))
+                    rng.shuffle(order)
 
-                # initialize new scheduler with updated parameters each epoch
-                scheduler = Scheduler(parameters=params)
+                params.requires_grad_(True)
+                (gradient,) = torch.autograd.grad(
+                    batches[order.pop()].loss(params), params
+                )
+                params = params.detach()
 
-                # stores the computed loss of each individual review
-                step_losses = []
+                # cosine annealing
+                step_size = (
+                    learning_rate * (1 + math.cos(math.pi * (step - 1) / num_steps)) / 2
+                )
 
-                # iterate through the card review histories (sequences)
-                for card_id in card_ids:
-                    card_review_history = self._revlogs_train[card_id][:max_seq_len]
+                # NAdam, with a decoupled pull towards the default parameters
+                momentum = beta_1 * momentum + (1 - beta_1) * gradient
+                variance = beta_2 * variance + (1 - beta_2) * gradient**2
+                direction = beta_1 * momentum / (1 - beta_1 ** (step + 1)) + (
+                    1 - beta_1
+                ) * gradient / (1 - beta_1**step)
+                scale = torch.sqrt(variance / (1 - beta_2**step)) + 1e-8
 
-                    # iterate through the current Card's review history (steps)
-                    for i in range(len(card_review_history)):
-                        review = card_review_history[i]
+                params = _clamp_parameters(
+                    params
+                    - step_size * direction / scale
+                    - step_size * anchor * (params - initial_params)
+                )
 
-                        # input
-                        x_date = review[0][0]
-                        # target
-                        y_retrievability = review[1]
-                        # update
-                        u_rating = review[0][1]
-
-                        # if this is the first review, create the Card object
-                        if i == 0:
-                            card = Card(card_id=card_id, due=x_date)
-
-                        # predicted target
-                        y_pred_retrievability = scheduler.get_card_retrievability(
-                            card=card, current_datetime=x_date
-                        )
-                        y_retrievability = torch.tensor(
-                            y_retrievability, dtype=torch.float64
-                        )
-
-                        # only compute step-loss on non-same-day reviews
-                        if card.last_review and (x_date - card.last_review).days > 0:
-                            step_loss = loss_fn(y_pred_retrievability, y_retrievability)
-                            step_losses.append(step_loss)
-
-                        # update the card's state
-                        card, _ = scheduler.review_card(
-                            card=card,
-                            rating=u_rating,
-                            review_datetime=x_date,
-                            review_duration=None,
-                        )
-
-                        # take a gradient step after each mini-batch
-                        if len(step_losses) == mini_batch_size:
-                            _update_parameters(
-                                step_losses=step_losses,
-                                adam_optimizer=adam_optimizer,
-                                params=params,
-                                lr_scheduler=lr_scheduler,
-                            )
-
-                            # update the scheduler's with the new parameters
-                            scheduler = Scheduler(parameters=params)
-                            # clear the step losses for next batch
-                            step_losses = []
-
-                            # remove gradient history from tensor card parameters for next batch
-                            card.stability = card.stability.detach()
-                            card.difficulty = card.difficulty.detach()
-
-                # update params on remaining review logs
-                if len(step_losses) > 0:
-                    _update_parameters(
-                        step_losses=step_losses,
-                        adam_optimizer=adam_optimizer,
-                        params=params,
-                        lr_scheduler=lr_scheduler,
-                    )
-
-                # compute the current batch loss after each epoch
-                detached_params = [
-                    x.detach().item() for x in list(params.detach())
-                ]  # convert to floats
-                with torch.no_grad():
-                    epoch_batch_loss = self._compute_batch_loss(
-                        parameters=detached_params
-                    )
-
-                # if the batch loss is better with the current parameters, update the current best parameters
-                if epoch_batch_loss < best_loss:
-                    best_loss = epoch_batch_loss
-                    best_params = detached_params
-
-            return best_params
+            return params.tolist()
 
         def _compute_probs_and_costs(self) -> dict[str, float]:
             review_log_df = pd.DataFrame(

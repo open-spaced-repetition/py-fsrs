@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TypedDict
 
-from typing_extensions import Self
+from typing_extensions import NotRequired, Self
 
 from fsrs.state import State
 
@@ -34,6 +34,7 @@ class CardDict(TypedDict):
     difficulty: float | None
     due: str
     last_review: str | None
+    stability_fast: NotRequired[float | None]
 
 
 @dataclass(init=False)
@@ -49,6 +50,7 @@ class Card:
         difficulty: Core mathematical parameter used for future scheduling.
         due: The date and time when the card is due next.
         last_review: The date and time of the card's last review.
+        stability_fast: The second, faster stability or None if the card is new or was last reviewed with FSRS-6.
     """
 
     card_id: int
@@ -58,6 +60,7 @@ class Card:
     difficulty: float | None
     due: datetime
     last_review: datetime | None
+    stability_fast: float | None
 
     def __init__(
         self,
@@ -68,6 +71,7 @@ class Card:
         difficulty: float | None = None,
         due: datetime | None = None,
         last_review: datetime | None = None,
+        stability_fast: float | None = None,
     ) -> None:
         if card_id is None:
             # epoch milliseconds of when the card was created
@@ -91,6 +95,8 @@ class Card:
 
         self.last_review = last_review
 
+        self.stability_fast = stability_fast
+
     def to_dict(self) -> CardDict:
         """
         Returns a dictionary representation of the Card object.
@@ -107,6 +113,7 @@ class Card:
             "difficulty": self.difficulty,
             "due": self.due.isoformat(),
             "last_review": self.last_review.isoformat() if self.last_review else None,
+            "stability_fast": self.stability_fast,
         }
 
     @classmethod
@@ -135,6 +142,12 @@ class Card:
             last_review=(
                 datetime.fromisoformat(source_dict["last_review"])
                 if source_dict["last_review"]
+                else None
+            ),
+            # missing in cards serialized before FSRS-7 was supported
+            stability_fast=(
+                float(stability_fast)
+                if (stability_fast := source_dict.get("stability_fast"))
                 else None
             ),
         )

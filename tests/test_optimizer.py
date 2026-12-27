@@ -1,38 +1,53 @@
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
-from random import shuffle
+from random import Random, shuffle
 
 import numpy as np
 import pandas as pd
 import pytest
+import torch
 
 from fsrs.card import Card
-from fsrs.optimizer import Optimizer
+from fsrs.memory_model import DEFAULT_PARAMETERS, LOWER_BOUNDS_PARAMETERS
+from fsrs.optimizer import Optimizer, _predict
 from fsrs.review_log import Rating, ReviewLog
-from fsrs.scheduler import DEFAULT_PARAMETERS, Scheduler
+from fsrs.scheduler import Scheduler
 
 test_optimal_parameters = [
-    0.12340357383516173,
-    1.2931,
-    2.397673571899466,
-    8.2956,
-    6.686820427099132,
-    0.45021679958387956,
-    3.077875127553957,
-    0.053520395733247045,
-    1.6539992229052127,
-    0.1466206769107436,
-    0.6300772488850335,
-    1.611965002575047,
-    0.012840136810798864,
-    0.34853762746216305,
-    1.8878958285806287,
-    0.8546376191171063,
-    1.8729,
-    0.6748536823468675,
-    0.20451266082721842,
-    0.22622814695113844,
-    0.46030603398979064,
+    0.09330149726356787,
+    2.2395,
+    3.8484982314503444,
+    11.7841,
+    6.269495668591749,
+    0.6721036710880022,
+    3.688659925264474,
+    2.006958341034864,
+    0.007366977590160477,
+    1.4334623309296022,
+    0.7485471751524936,
+    0.8124269960833921,
+    0.342975736851414,
+    1.0,
+    1.0,
+    1.619261768705842,
+    0.6986579501080533,
+    4.173615092848394,
+    0.7817353134845332,
+    0.3626176640120845,
+    2.322982553860296,
+    0.9881620916449337,
+    1.0869,
+    0.17136071760597163,
+    0.9499996646647074,
+    0.22962720472040607,
+    0.8354182965941597,
+    0.26138009881237334,
+    0.7105083816708441,
+    0.27805535698044603,
+    0.5017851293820116,
+    0.3906270555138234,
+    0.3580361107313039,
+    0.20361583823307083,
 ]
 
 
@@ -116,7 +131,7 @@ class TestOptimizer:
 
         review_logs = get_revlogs()
 
-        # if there are fewer review logs than the minibatch size of 512, then the parameters returned are the starting parameters
+        # if there are fewer than 512 reviews to predict, then the parameters returned are the starting parameters
         few_revlogs = review_logs[0:500]
 
         optimizer = Optimizer(few_revlogs)
@@ -174,29 +189,7 @@ class TestOptimizer:
         )
 
         # computing the optimal retention with a different set of parameters can yield a different result
-        parameters_2 = [
-            0.01,
-            0.01,
-            0.01,
-            0.01,
-            1.0,
-            0.1,
-            0.1,
-            0.01,
-            0.0,
-            0.0,
-            0.01,
-            0.1,
-            0.01,
-            0.01,
-            0.01,
-            0.0,
-            1.0,
-            0.0,
-            0.0,
-            0.0,
-            0.1,
-        ]
+        parameters_2 = [0.01, 0.01, 0.01, 0.01, *DEFAULT_PARAMETERS[4:]]
         optimal_retention_parameters_2 = optimizer_2.compute_optimal_retention(
             parameters=parameters_2
         )
@@ -247,7 +240,7 @@ class TestOptimizer:
             probs_and_costs_dict=probs_and_costs_dict,
         )
 
-        assert round(simulation_cost_0_75) == 239312
+        assert round(simulation_cost_0_75) == 269182
 
         simulation_cost_0_85 = optimizer._simulate_cost(
             desired_retention=0.85,
@@ -256,7 +249,7 @@ class TestOptimizer:
             probs_and_costs_dict=probs_and_costs_dict,
         )
 
-        assert round(simulation_cost_0_85) == 209967
+        assert round(simulation_cost_0_85) == 229566
 
         simulation_cost_0_95 = optimizer._simulate_cost(
             desired_retention=0.95,
@@ -265,7 +258,7 @@ class TestOptimizer:
             probs_and_costs_dict=probs_and_costs_dict,
         )
 
-        assert round(simulation_cost_0_95) == 262009
+        assert round(simulation_cost_0_95) == 299842
 
         # holds true for these specific revlogs
         assert simulation_cost_0_85 <= simulation_cost_0_75
@@ -294,3 +287,40 @@ class TestOptimizer:
 
         optimizer = Optimizer(review_logs)
         _ = optimizer.compute_optimal_parameters()  # this should not raise an exception
+
+    def test_predictions_match_scheduler(self):
+        """
+        the optimizer's batched memory model is the same as the scheduler's
+        """
+
+        rng = Random(42)
+        parameters = [
+            max(value * rng.uniform(0.97, 1.0), lower_bound)
+            for value, lower_bound in zip(DEFAULT_PARAMETERS, LOWER_BOUNDS_PARAMETERS)
+        ]
+        scheduler = Scheduler(parameters=parameters)
+
+        num_cards, num_reviews = 50, 20
+        elapsed_days = torch.zeros((num_reviews, num_cards), dtype=torch.float64)
+        ratings = torch.zeros((num_reviews, num_cards), dtype=torch.int64)
+        expected = torch.ones((num_reviews, num_cards), dtype=torch.float64)
+
+        for column in range(num_cards):
+            card = Card()
+            review_datetime = datetime(2026, 1, 1, tzinfo=timezone.utc)
+            for row in range(num_reviews):
+                rating = rng.choice(list(Rating))
+                if row > 0:
+                    elapsed = timedelta(days=10 ** rng.uniform(-4, 2.5))
+                    review_datetime += elapsed
+                    elapsed_days[row, column] = elapsed / timedelta(days=1)
+                    expected[row, column] = scheduler.get_card_retrievability(
+                        card, review_datetime
+                    )
+                ratings[row, column] = int(rating)
+                card, _ = scheduler.review_card(card, rating, review_datetime)
+
+        predictions = _predict(
+            torch.tensor(parameters, dtype=torch.float64), elapsed_days, ratings
+        )
+        assert torch.allclose(predictions, expected, rtol=1e-9, atol=0)

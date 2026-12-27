@@ -17,94 +17,21 @@ from copy import copy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from random import random
-from typing import TYPE_CHECKING, TypedDict, overload
+from typing import TypedDict
 
+from typing_extensions import Self
+
+from fsrs import memory_model
 from fsrs.card import Card
+from fsrs.memory_model import (
+    DEFAULT_PARAMETERS,
+    LOWER_BOUNDS_PARAMETERS,
+    UPPER_BOUNDS_PARAMETERS,
+    MemoryState,
+)
 from fsrs.rating import Rating
 from fsrs.review_log import ReviewLog
 from fsrs.state import State
-
-if TYPE_CHECKING:
-    from torch import Tensor  # torch is optional; import only for type checking
-from typing_extensions import Self
-
-FSRS_DEFAULT_DECAY = 0.1542
-DEFAULT_PARAMETERS = (
-    0.212,
-    1.2931,
-    2.3065,
-    8.2956,
-    6.4133,
-    0.8334,
-    3.0194,
-    0.001,
-    1.8722,
-    0.1666,
-    0.796,
-    1.4835,
-    0.0614,
-    0.2629,
-    1.6483,
-    0.6014,
-    1.8729,
-    0.5425,
-    0.0912,
-    0.0658,
-    FSRS_DEFAULT_DECAY,
-)
-
-STABILITY_MIN = 0.001
-LOWER_BOUNDS_PARAMETERS = (
-    STABILITY_MIN,
-    STABILITY_MIN,
-    STABILITY_MIN,
-    STABILITY_MIN,
-    1.0,
-    0.001,
-    0.001,
-    0.001,
-    0.0,
-    0.0,
-    0.001,
-    0.001,
-    0.001,
-    0.001,
-    0.0,
-    0.0,
-    1.0,
-    0.0,
-    0.0,
-    0.0,
-    0.1,
-)
-
-INITIAL_STABILITY_MAX = 100.0
-UPPER_BOUNDS_PARAMETERS = (
-    INITIAL_STABILITY_MAX,
-    INITIAL_STABILITY_MAX,
-    INITIAL_STABILITY_MAX,
-    INITIAL_STABILITY_MAX,
-    10.0,
-    4.0,
-    4.0,
-    0.75,
-    4.5,
-    0.8,
-    3.5,
-    5.0,
-    0.25,
-    0.9,
-    4.0,
-    1.0,
-    6.0,
-    2.0,
-    2.0,
-    0.8,
-    0.8,
-)
-
-MIN_DIFFICULTY = 1.0
-MAX_DIFFICULTY = 10.0
 
 FUZZ_RANGES = [
     {
@@ -184,14 +111,15 @@ class Scheduler:
         self.maximum_interval = maximum_interval
         self.enable_fuzzing = enable_fuzzing
 
-        self._DECAY = -self.parameters[20]
-        self._FACTOR = 0.9 ** (1 / self._DECAY) - 1
-
     def _validate_parameters(self, *, parameters: Sequence[float]) -> None:
         if len(parameters) != len(LOWER_BOUNDS_PARAMETERS):
-            raise ValueError(
-                f"Expected {len(LOWER_BOUNDS_PARAMETERS)} parameters, got {len(parameters)}."
-            )
+            error_message = f"Expected {len(LOWER_BOUNDS_PARAMETERS)} parameters, got {len(parameters)}."
+            if len(parameters) == 21:
+                error_message += (
+                    " These look like FSRS-6 parameters, which FSRS-7 can't use:"
+                    " compute new ones with the Optimizer or use the default parameters."
+                )
+            raise ValueError(error_message)
 
         error_messages = []
         for index, (parameter, lower_bound, upper_bound) in enumerate(
@@ -229,9 +157,11 @@ class Scheduler:
         if current_datetime is None:
             current_datetime = datetime.now(timezone.utc)
 
-        elapsed_days = max(0, (current_datetime - card.last_review).days)
-
-        return (1 + self._FACTOR * elapsed_days / card.stability) ** self._DECAY
+        return memory_model.retrievability(
+            self.parameters,
+            self._memory_state(card),
+            (current_datetime - card.last_review) / timedelta(days=1),
+        )
 
     def review_card(
         self,
@@ -268,42 +198,13 @@ class Scheduler:
         if review_datetime is None:
             review_datetime = datetime.now(timezone.utc)
 
-        days_since_last_review = (
-            (review_datetime - card.last_review).days if card.last_review else None
+        self._update_memory_state(
+            card=card, rating=rating, review_datetime=review_datetime
         )
 
         match card.state:
             case State.Learning:
                 assert card.step is not None
-
-                # update the card's stability and difficulty
-                if card.stability is None or card.difficulty is None:
-                    card.stability = self._initial_stability(rating=rating)
-                    card.difficulty = self._initial_difficulty(
-                        rating=rating, clamp=True
-                    )
-
-                elif days_since_last_review is not None and days_since_last_review < 1:
-                    card.stability = self._short_term_stability(
-                        stability=card.stability, rating=rating
-                    )
-                    card.difficulty = self._next_difficulty(
-                        difficulty=card.difficulty, rating=rating
-                    )
-
-                else:
-                    card.stability = self._next_stability(
-                        difficulty=card.difficulty,
-                        stability=card.stability,
-                        retrievability=self.get_card_retrievability(
-                            card,
-                            current_datetime=review_datetime,
-                        ),
-                        rating=rating,
-                    )
-                    card.difficulty = self._next_difficulty(
-                        difficulty=card.difficulty, rating=rating
-                    )
 
                 # calculate the card's next interval
                 ## first if-clause handles edge case where the Card in the Learning state was previously
@@ -315,8 +216,7 @@ class Scheduler:
                     card.state = State.Review
                     card.step = None
 
-                    next_interval_days = self._next_interval(stability=card.stability)
-                    next_interval = timedelta(days=next_interval_days)
+                    next_interval = self._next_interval(card=card)
 
                 else:
                     match rating:
@@ -343,10 +243,7 @@ class Scheduler:
                                 card.state = State.Review
                                 card.step = None
 
-                                next_interval_days = self._next_interval(
-                                    stability=card.stability
-                                )
-                                next_interval = timedelta(days=next_interval_days)
+                                next_interval = self._next_interval(card=card)
 
                             else:
                                 card.step += 1
@@ -356,10 +253,7 @@ class Scheduler:
                             card.state = State.Review
                             card.step = None
 
-                            next_interval_days = self._next_interval(
-                                stability=card.stability
-                            )
-                            next_interval = timedelta(days=next_interval_days)
+                            next_interval = self._next_interval(card=card)
 
                         case _:
                             raise ValueError(f"Unknown rating: {rating}")
@@ -368,35 +262,12 @@ class Scheduler:
                 assert card.stability is not None
                 assert card.difficulty is not None
 
-                # update the card's stability and difficulty
-                if days_since_last_review is not None and days_since_last_review < 1:
-                    card.stability = self._short_term_stability(
-                        stability=card.stability, rating=rating
-                    )
-                else:
-                    card.stability = self._next_stability(
-                        difficulty=card.difficulty,
-                        stability=card.stability,
-                        retrievability=self.get_card_retrievability(
-                            card,
-                            current_datetime=review_datetime,
-                        ),
-                        rating=rating,
-                    )
-
-                card.difficulty = self._next_difficulty(
-                    difficulty=card.difficulty, rating=rating
-                )
-
                 # calculate the card's next interval
                 match rating:
                     case Rating.Again:
                         # if there are no relearning steps (they were left blank)
                         if len(self.relearning_steps) == 0:
-                            next_interval_days = self._next_interval(
-                                stability=card.stability
-                            )
-                            next_interval = timedelta(days=next_interval_days)
+                            next_interval = self._next_interval(card=card)
 
                         else:
                             card.state = State.Relearning
@@ -405,10 +276,7 @@ class Scheduler:
                             next_interval = self.relearning_steps[card.step]
 
                     case Rating.Hard | Rating.Good | Rating.Easy:
-                        next_interval_days = self._next_interval(
-                            stability=card.stability
-                        )
-                        next_interval = timedelta(days=next_interval_days)
+                        next_interval = self._next_interval(card=card)
 
                     case _:
                         raise ValueError(f"Unknown rating: {rating}")
@@ -417,29 +285,6 @@ class Scheduler:
                 assert card.stability is not None
                 assert card.difficulty is not None
                 assert card.step is not None
-
-                # update the card's stability and difficulty
-                if days_since_last_review is not None and days_since_last_review < 1:
-                    card.stability = self._short_term_stability(
-                        stability=card.stability, rating=rating
-                    )
-                    card.difficulty = self._next_difficulty(
-                        difficulty=card.difficulty, rating=rating
-                    )
-
-                else:
-                    card.stability = self._next_stability(
-                        difficulty=card.difficulty,
-                        stability=card.stability,
-                        retrievability=self.get_card_retrievability(
-                            card,
-                            current_datetime=review_datetime,
-                        ),
-                        rating=rating,
-                    )
-                    card.difficulty = self._next_difficulty(
-                        difficulty=card.difficulty, rating=rating
-                    )
 
                 # calculate the card's next interval
                 ## first if-clause handles edge case where the Card in the Relearning state was previously
@@ -451,8 +296,7 @@ class Scheduler:
                     card.state = State.Review
                     card.step = None
 
-                    next_interval_days = self._next_interval(stability=card.stability)
-                    next_interval = timedelta(days=next_interval_days)
+                    next_interval = self._next_interval(card=card)
 
                 else:
                     match rating:
@@ -479,10 +323,7 @@ class Scheduler:
                                 card.state = State.Review
                                 card.step = None
 
-                                next_interval_days = self._next_interval(
-                                    stability=card.stability
-                                )
-                                next_interval = timedelta(days=next_interval_days)
+                                next_interval = self._next_interval(card=card)
 
                             else:
                                 card.step += 1
@@ -492,10 +333,7 @@ class Scheduler:
                             card.state = State.Review
                             card.step = None
 
-                            next_interval_days = self._next_interval(
-                                stability=card.stability
-                            )
-                            next_interval = timedelta(days=next_interval_days)
+                            next_interval = self._next_interval(card=card)
 
                         case _:
                             raise ValueError(f"Unknown rating: {rating}")
@@ -637,173 +475,52 @@ class Scheduler:
         source_dict: SchedulerDict = json.loads(source_json)
         return cls.from_dict(source_dict=source_dict)
 
-    @overload
-    def _clamp_difficulty(self, *, difficulty: float) -> float: ...
-    @overload
-    def _clamp_difficulty(self, *, difficulty: Tensor) -> Tensor: ...
-    def _clamp_difficulty(self, *, difficulty: float | Tensor) -> float | Tensor:
-        if isinstance(difficulty, (int, float)):
-            difficulty = min(max(difficulty, MIN_DIFFICULTY), MAX_DIFFICULTY)
+    def _memory_state(self, card: Card) -> MemoryState:
+        assert card.stability is not None
+        assert card.difficulty is not None
+
+        # a card that was last reviewed with FSRS-6 has no fast stability yet
+        stability_fast = card.stability_fast
+        if stability_fast is None:
+            stability_fast = memory_model.FAST_STABILITY_RATIO * card.stability
+
+        return MemoryState(card.stability, stability_fast, card.difficulty)
+
+    def _update_memory_state(
+        self, *, card: Card, rating: Rating, review_datetime: datetime
+    ) -> None:
+        """
+        Updates the card's stabilities and difficulty in place, before its state and last review change.
+        """
+
+        if card.stability is None or card.difficulty is None:
+            memory_state = memory_model.initial_state(self.parameters, rating)
         else:
-            difficulty = difficulty.clamp(min=MIN_DIFFICULTY, max=MAX_DIFFICULTY)
-
-        return difficulty
-
-    @overload
-    def _clamp_stability(self, *, stability: float) -> float: ...
-    @overload
-    def _clamp_stability(self, *, stability: Tensor) -> Tensor: ...
-    def _clamp_stability(self, *, stability: float | Tensor) -> float | Tensor:
-        if isinstance(stability, (int, float)):
-            stability = max(stability, STABILITY_MIN)
-        else:
-            stability = stability.clamp(min=STABILITY_MIN)
-
-        return stability
-
-    def _initial_stability(self, *, rating: Rating) -> float:
-        initial_stability = self.parameters[rating - 1]
-
-        initial_stability = self._clamp_stability(stability=initial_stability)
-
-        return initial_stability
-
-    def _initial_difficulty(self, *, rating: Rating, clamp: bool) -> float:
-        initial_difficulty = (
-            self.parameters[4] - (math.e ** (self.parameters[5] * (rating - 1))) + 1
-        )
-
-        if clamp:
-            initial_difficulty = self._clamp_difficulty(difficulty=initial_difficulty)
-
-        return initial_difficulty
-
-    def _next_interval(self, *, stability: float) -> int:
-        next_interval = (stability / self._FACTOR) * (
-            (self.desired_retention ** (1 / self._DECAY)) - 1
-        )
-
-        if not isinstance(next_interval, (int, float)):
-            next_interval = next_interval.detach().item()
-
-        next_interval = round(next_interval)  # intervals are full days
-
-        # must be at least 1 day long
-        next_interval = max(next_interval, 1)
-
-        # can not be longer than the maximum interval
-        next_interval = min(next_interval, self.maximum_interval)
-
-        return next_interval
-
-    def _short_term_stability(self, *, stability: float, rating: Rating) -> float:
-        short_term_stability_increase = (
-            math.e ** (self.parameters[17] * (rating - 3 + self.parameters[18]))
-        ) * (stability ** -self.parameters[19])
-
-        if rating in (Rating.Hard, Rating.Good, Rating.Easy):
-            if isinstance(short_term_stability_increase, (int, float)):
-                short_term_stability_increase = max(short_term_stability_increase, 1.0)
-            else:
-                short_term_stability_increase = short_term_stability_increase.clamp(
-                    min=1.0
-                )
-
-        short_term_stability = stability * short_term_stability_increase
-
-        short_term_stability = self._clamp_stability(stability=short_term_stability)
-
-        return short_term_stability
-
-    def _next_difficulty(self, *, difficulty: float, rating: Rating) -> float:
-        def _linear_damping(*, delta_difficulty: float, difficulty: float) -> float:
-            return (10.0 - difficulty) * delta_difficulty / 9.0
-
-        def _mean_reversion(*, arg_1: float, arg_2: float) -> float:
-            return self.parameters[7] * arg_1 + (1 - self.parameters[7]) * arg_2
-
-        arg_1 = self._initial_difficulty(rating=Rating.Easy, clamp=False)
-
-        delta_difficulty = -(self.parameters[6] * (rating - 3))
-        arg_2 = difficulty + _linear_damping(
-            delta_difficulty=delta_difficulty, difficulty=difficulty
-        )
-
-        next_difficulty = _mean_reversion(arg_1=arg_1, arg_2=arg_2)
-
-        next_difficulty = self._clamp_difficulty(difficulty=next_difficulty)
-
-        return next_difficulty
-
-    def _next_stability(
-        self,
-        *,
-        difficulty: float,
-        stability: float,
-        retrievability: float,
-        rating: Rating,
-    ) -> float:
-        if rating == Rating.Again:
-            next_stability = self._next_forget_stability(
-                difficulty=difficulty,
-                stability=stability,
-                retrievability=retrievability,
+            elapsed_days = (
+                (review_datetime - card.last_review) / timedelta(days=1)
+                if card.last_review
+                else 0.0
+            )
+            memory_state = memory_model.next_state(
+                self.parameters, self._memory_state(card), elapsed_days, rating
             )
 
-        elif rating in (Rating.Hard, Rating.Good, Rating.Easy):
-            next_stability = self._next_recall_stability(
-                difficulty=difficulty,
-                stability=stability,
-                retrievability=retrievability,
-                rating=rating,
-            )
+        card.stability, card.stability_fast, card.difficulty = memory_state
 
-        else:
-            raise ValueError(f"Unknown rating: {rating}")
+    def _next_interval(self, *, card: Card) -> timedelta:
+        """
+        Computes the next interval of a card in the Review state, before fuzzing.
+        """
 
-        next_stability = self._clamp_stability(stability=next_stability)
-
-        return next_stability
-
-    def _next_forget_stability(
-        self, *, difficulty: float, stability: float, retrievability: float
-    ) -> float:
-        next_forget_stability_long_term_params = (
-            self.parameters[11]
-            * (difficulty ** -self.parameters[12])
-            * (((stability + 1) ** (self.parameters[13])) - 1)
-            * (math.e ** ((1 - retrievability) * self.parameters[14]))
+        interval_days = memory_model.interval(
+            self.parameters, self._memory_state(card), self.desired_retention
         )
 
-        next_forget_stability_short_term_params = stability / (
-            math.e ** (self.parameters[17] * self.parameters[18])
-        )
+        # FSRS-7 can tell parts of a day apart, so intervals shorter than a day are kept
+        if interval_days < 1:
+            return timedelta(seconds=max(round(interval_days * 86400), 1))
 
-        return min(
-            next_forget_stability_long_term_params,
-            next_forget_stability_short_term_params,
-        )
-
-    def _next_recall_stability(
-        self,
-        *,
-        difficulty: float,
-        stability: float,
-        retrievability: float,
-        rating: Rating,
-    ) -> float:
-        hard_penalty = self.parameters[15] if rating == Rating.Hard else 1
-        easy_bonus = self.parameters[16] if rating == Rating.Easy else 1
-
-        return stability * (
-            1
-            + (math.e ** (self.parameters[8]))
-            * (11 - difficulty)
-            * (stability ** -self.parameters[9])
-            * ((math.e ** ((1 - retrievability) * self.parameters[10])) - 1)
-            * hard_penalty
-            * easy_bonus
-        )
+        return timedelta(days=min(round(interval_days), self.maximum_interval))
 
     def _get_fuzzed_interval(self, *, interval: timedelta) -> timedelta:
         """

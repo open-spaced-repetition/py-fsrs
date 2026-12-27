@@ -8,8 +8,9 @@ from datetime import datetime, timedelta, timezone, tzinfo
 import pytest
 
 from fsrs.card import Card, State
+from fsrs.memory_model import DEFAULT_PARAMETERS, STABILITY_MIN
 from fsrs.review_log import Rating, ReviewLog
-from fsrs.scheduler import DEFAULT_PARAMETERS, STABILITY_MIN, Scheduler
+from fsrs.scheduler import Scheduler
 
 TEST_RATINGS_1 = (
     Rating.Good,
@@ -46,7 +47,7 @@ class TestPyFSRS:
 
             review_datetime = card.due
 
-        assert ivl_history == [0, 2, 11, 46, 163, 498, 0, 0, 2, 4, 7, 12, 21]
+        assert ivl_history == [0, 10, 43, 143, 445, 1331, 0, 0, 0, 2, 3, 6, 9]
 
     def test_repeated_correct_reviews(self):
         scheduler = Scheduler(enable_fuzzing=False)
@@ -85,8 +86,8 @@ class TestPyFSRS:
                 card=card, rating=rating, review_datetime=review_datetime
             )
 
-        assert card.stability == pytest.approx(53.62691, abs=1e-4)
-        assert card.difficulty == pytest.approx(6.3574867, abs=1e-4)
+        assert card.stability == pytest.approx(25.98572, abs=1e-4)
+        assert card.difficulty == pytest.approx(5.877549, abs=1e-4)
 
     def test_repeat_default_arg(self):
         scheduler = Scheduler()
@@ -363,32 +364,10 @@ class TestPyFSRS:
             ivl_history.append(ivl)
             now = card.due
 
-        assert ivl_history == [0, 2, 11, 46, 163, 498, 0, 0, 2, 4, 7, 12, 21]
+        assert ivl_history == [0, 10, 43, 143, 445, 1331, 0, 0, 0, 2, 3, 6, 9]
 
         # initialize another scheduler and verify parameters are properly set
-        parameters2 = (
-            0.1456,
-            0.4186,
-            1.1104,
-            4.1315,
-            5.2417,
-            1.3098,
-            0.8975,
-            0.0010,
-            1.5674,
-            0.0567,
-            0.9661,
-            2.0275,
-            0.1592,
-            0.2446,
-            1.5071,
-            0.2272,
-            2.8755,
-            1.234,
-            0.56789,
-            0.1437,
-            0.2,
-        )
+        parameters2 = (0.2, 2.5, *DEFAULT_PARAMETERS[2:])
         desired_retention2 = 0.85
         maximum_interval2 = 3650
         scheduler2 = Scheduler(
@@ -614,9 +593,8 @@ class TestPyFSRS:
 
         assert card.state == State.Review
         assert card.step is None
-        assert (
-            round((card.due - prev_due).total_seconds() / 3600) >= 24
-        )  # card is due in at least 1 full day
+        # longer than the relearning step
+        assert card.due - prev_due > timedelta(minutes=10)
 
     def test_fuzz(self):
         scheduler = Scheduler()
@@ -637,7 +615,7 @@ class TestPyFSRS:
         )
         interval = card.due - prev_due
 
-        assert interval.days == 12
+        assert interval.days == 40
 
         # seed 2
         random.seed(12345)
@@ -655,7 +633,7 @@ class TestPyFSRS:
         )
         interval = card.due - prev_due
 
-        assert interval.days == 11
+        assert interval.days == 39
 
     def test_fuzzed_interval_edges(self, monkeypatch):
         scheduler = Scheduler()
@@ -707,8 +685,7 @@ class TestPyFSRS:
         )
 
         assert card.state == State.Review
-        interval = (card.due - card.last_review).days
-        assert interval >= 1
+        assert card.due > card.last_review
 
     def test_no_relearning_steps(self):
         scheduler = Scheduler(relearning_steps=())
@@ -729,8 +706,7 @@ class TestPyFSRS:
         )
         assert card.state == State.Review
 
-        interval = (card.due - card.last_review).days
-        assert interval >= 1
+        assert card.due > card.last_review
 
     def test_one_card_multiple_schedulers(self):
         scheduler_with_two_learning_steps = Scheduler(
@@ -879,7 +855,7 @@ class TestPyFSRS:
             card, Rating.Hard, review_datetime + timedelta(minutes=1)
         )
 
-        assert card.stability == previous_stability
+        assert card.stability >= previous_stability
 
     def test_scheduler_parameter_validation(self):
         # initializing a Scheduler object with valid parameters works
@@ -1198,27 +1174,8 @@ class TestPyFSRS:
             review_logs.append(review_log)
 
         DIFFERENT_PARAMETERS = [
-            0.12340357383516173,
-            1.2931,
-            2.397673571899466,
-            8.2956,
-            6.686820427099132,
-            0.45021679958387956,
-            3.077875127553957,
-            0.053520395733247045,
-            1.6539992229052127,
-            0.1466206769107436,
-            0.6300772488850335,
-            1.611965002575047,
-            0.012840136810798864,
-            0.34853762746216305,
-            1.8878958285806287,
-            0.8546376191171063,
-            1.8729,
-            0.6748536823468675,
-            0.20451266082721842,
-            0.22622814695113844,
-            0.46030603398979064,
+            value * 0.95 if 4 <= i <= 12 else value
+            for i, value in enumerate(DEFAULT_PARAMETERS)
         ]
         assert scheduler.parameters != DIFFERENT_PARAMETERS
         scheduler_with_different_parameters = Scheduler(parameters=DIFFERENT_PARAMETERS)
@@ -1326,3 +1283,189 @@ class TestPyFSRS:
     def test_import_non_existent_module(self):
         with pytest.raises(ImportError):
             from fsrs import NotAModule  # noqa: F401 (linter: unused import)
+
+
+START = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+
+# computed with fsrs-rs 7.0.0 and its default parameters: (rating, days since the last review) followed by
+# (stability, stability_fast, difficulty, interval at 90% retention, retrievability after 1.5 days)
+# fmt: off
+REFERENCE_HISTORIES = [
+    [
+        ((3, 0), (3.9221, 3.13768, 3.53072, 4.77772, 0.930565)),
+        ((3, 1), (8.21439, 135.77, 3.49772, 18.0046, 0.966859)),
+        ((3, 3), (14.4099, 373.49, 3.46504, 38.1385, 0.980081)),
+        ((1, 8), (3.02819, 0.910617, 9.01999, 0.0681383, 0.829249)),
+        ((3, 0.01), (4.12603, 10.838, 8.9321, 0.584698, 0.870217)),
+        ((3, 21), (10.2264, 84.9782, 8.84507, 4.36657, 0.934555)),
+    ],
+    [
+        ((1, 0), (0.1104, 0.08832, 6.1686, 3.82756e-05, 0.506792)),
+        ((1, 0.99791664), (0.0670645, 0.0165659, 8.04791, 3.97447e-06, 0.381156)),
+        ((3, 0.0013888889), (0.283593, 7.14395, 7.96973, 0.0053469, 0.630967)),
+        ((3, 0.0020833334), (0.413744, 11.6982, 7.89233, 0.012906, 0.681205)),
+        ((2, 0.5), (0.979525, 44.865, 8.66905, 0.0949155, 0.770909)),
+        ((4, 2.75), (2.60984, 119.596, 8.0458, 0.805853, 0.874095)),
+    ],
+    [
+        ((4, 0), (11.7841, 9.42728, 1.0, 53.8694, 0.976629)),
+        ((2, 0.001), (12.2295, 13.9513, 4.63619, 19.3677, 0.962916)),
+        ((1, 0.25), (2.65884, 0.348517, 9.25937, 0.0139713, 0.807543)),
+        ((3, 0), (2.65894, 0.348517, 9.16908, 0.0152433, 0.809487)),
+        ((4, 1.5), (5.02867, 25.8262, 8.74326, 1.18408, 0.892111)),
+        ((2, 2.75), (7.37282, 65.0005, 9.16695, 2.29732, 0.914599)),
+        ((1, 100.5), (2.31633, 0.894785, 9.61569, 0.0149039, 0.791698)),
+    ],
+]
+# fmt: on
+
+
+def scheduler_without_steps(**kwargs) -> Scheduler:
+    return Scheduler(
+        **{
+            "learning_steps": (),
+            "relearning_steps": (),
+            "enable_fuzzing": False,
+            **kwargs,
+        }
+    )
+
+
+class TestMemoryModel:
+    @pytest.mark.parametrize("history", REFERENCE_HISTORIES)
+    def test_matches_reference_implementation(self, history):
+        scheduler = scheduler_without_steps()
+        card, now = Card(), START
+
+        for (rating, days), expected in history:
+            now += timedelta(days=days)
+            card, _ = scheduler.review_card(card, Rating(rating), now)
+            stability, stability_fast, difficulty, interval, retrievability = expected
+
+            assert card.stability == pytest.approx(stability, rel=1e-4)
+            assert card.stability_fast == pytest.approx(stability_fast, rel=1e-4)
+            assert card.difficulty == pytest.approx(difficulty, rel=1e-4)
+            assert scheduler.get_card_retrievability(
+                card, now + timedelta(days=1.5)
+            ) == pytest.approx(retrievability, rel=1e-4)
+
+            # shorter than a day: to the second, at least one; otherwise whole days
+            if interval < 1:
+                expected_seconds = max(round(interval * 86400), 1)
+                assert (card.due - now).total_seconds() == pytest.approx(
+                    expected_seconds, abs=1, rel=1e-3
+                )
+            else:
+                assert card.due - now == timedelta(days=round(interval))
+
+    def test_parameters_out_of_bounds(self):
+        parameters = list(DEFAULT_PARAMETERS)
+        parameters[25] = 0.9
+        with pytest.raises(ValueError, match=r"parameters\[25\]"):
+            Scheduler(parameters=parameters)
+
+    @pytest.mark.parametrize("desired_retention", [0.7, 0.8, 0.9])
+    def test_card_is_due_at_desired_retention(self, desired_retention):
+        scheduler = scheduler_without_steps(desired_retention=desired_retention)
+        card, _ = scheduler.review_card(Card(), Rating.Hard, START)
+
+        half_a_day = timedelta(days=0.5)  # intervals are rounded to whole days
+        assert (
+            scheduler.get_card_retrievability(card, card.due + half_a_day)
+            <= desired_retention
+            <= scheduler.get_card_retrievability(card, card.due - half_a_day)
+        )
+
+    def test_retrievability_changes_within_a_day(self):
+        scheduler = scheduler_without_steps()
+        assert scheduler.get_card_retrievability(Card()) == 0
+
+        card, _ = scheduler.review_card(Card(), Rating.Good, START)
+        retrievabilities = [
+            scheduler.get_card_retrievability(card, START + timedelta(hours=hours))
+            for hours in range(24)
+        ]
+        assert retrievabilities == sorted(set(retrievabilities), reverse=True)
+
+    def test_learning_steps(self):
+        scheduler = Scheduler(enable_fuzzing=False)
+
+        card, _ = scheduler.review_card(Card(), Rating.Good, START)
+        assert card.state == State.Learning
+        assert card.due - START == timedelta(minutes=10)
+
+        card, _ = scheduler.review_card(card, Rating.Good, card.due)
+        assert card.state == State.Review
+
+        card, _ = scheduler.review_card(card, Rating.Again, card.due)
+        assert card.state == State.Relearning
+
+    def test_maximum_interval(self):
+        scheduler = scheduler_without_steps(maximum_interval=10)
+        card, _ = scheduler.review_card(Card(), Rating.Easy, START)
+        assert card.due - START == timedelta(days=10)
+
+    def test_extreme_histories_stay_finite(self):
+        scheduler = scheduler_without_steps()
+        for rating in Rating:
+            card, now = Card(), START
+            for days in [0, 0, 1e-5, 3000] * 25:
+                now += timedelta(days=days)
+                card, _ = scheduler.review_card(card, rating, now)
+                assert 0 < card.stability <= 36500
+                assert 0 < card.stability_fast <= 36500
+                assert 1 <= card.difficulty <= 10
+                assert now < card.due <= now + timedelta(days=36500)
+
+    def test_serialization(self):
+        scheduler = scheduler_without_steps()
+        assert Scheduler.from_json(scheduler.to_json()) == scheduler
+
+        card, _ = scheduler.review_card(Card(), Rating.Good, START)
+        assert card.stability_fast is not None
+        assert Card.from_json(card.to_json()) == card
+
+        # cards serialized by earlier versions of this package
+        card_dict = Card().to_dict()
+        del card_dict["stability_fast"]
+        assert Card.from_dict(card_dict).stability_fast is None
+
+    def test_fsrs6_parameters(self):
+        with pytest.raises(ValueError, match="FSRS-6"):
+            Scheduler(parameters=[0.5] * 21)
+
+    def test_fsrs6_card(self):
+        """
+        Cards serialized by earlier versions of this package have no fast stability
+        """
+
+        scheduler = scheduler_without_steps()
+        card = Card.from_dict(
+            {
+                "card_id": 1,
+                "state": 2,
+                "step": None,
+                "stability": 10.0,
+                "difficulty": 5.0,
+                "due": (START + timedelta(days=10)).isoformat(),
+                "last_review": START.isoformat(),
+            }
+        )
+        assert card.stability_fast is None
+
+        # without the review logs, it is estimated
+        assert 0 < scheduler.get_card_retrievability(card, card.due) < 1
+        reviewed, _ = scheduler.review_card(card, Rating.Good, card.due)
+        assert reviewed.stability_fast is not None
+
+        # with them, the card is as if it had always been scheduled with FSRS-7
+        review_logs = [
+            ReviewLog(1, rating, START + timedelta(days=days), None)
+            for rating, days in ((Rating.Good, 0), (Rating.Hard, 2), (Rating.Good, 5))
+        ]
+        expected = Card(card_id=1)
+        for review_log in review_logs:
+            expected, _ = scheduler.review_card(
+                expected, review_log.rating, review_log.review_datetime
+            )
+        assert scheduler.reschedule_card(card, review_logs) == expected

@@ -104,27 +104,40 @@ from datetime import timedelta
 # NOTE: the following arguments are also the defaults
 scheduler = Scheduler(
     parameters = (
-            0.212,
-            1.2931,
-            2.3065,
-            8.2956,
-            6.4133,
-            0.8334,
-            3.0194,
-            0.001,
-            1.8722,
-            0.1666,
-            0.796,
-            1.4835,
-            0.0614,
-            0.2629,
-            1.6483,
-            0.6014,
-            1.8729,
-            0.5425,
-            0.0912,
-            0.0658,
-            0.1542,
+            0.1104,
+            2.2395,
+            3.9221,
+            11.7841,
+            6.1686,
+            0.6457,
+            3.6807,
+            1.9795,
+            0.0,
+            1.3826,
+            0.7024,
+            0.5999,
+            0.8146,
+            0.6398,
+            1.0,
+            1.3207,
+            0.6707,
+            3.8668,
+            0.4416,
+            0.0934,
+            1.8631,
+            0.6162,
+            1.0869,
+            0.1567,
+            0.0801,
+            0.2421,
+            0.9464,
+            0.1433,
+            0.7145,
+            0.0,
+            0.5667,
+            0.3734,
+            0.5333,
+            0.3048,
     ),
     desired_retention = 0.9,
     learning_steps = (timedelta(minutes=1), timedelta(minutes=10)),
@@ -136,7 +149,7 @@ scheduler = Scheduler(
 
 #### Explanation of parameters
 
-`parameters` are a set of 21 model weights that affect how the FSRS scheduler will schedule future reviews. If you're not familiar with optimizing FSRS, it is best not to modify these default values.
+`parameters` are a set of 34 model weights that affect how the FSRS scheduler will schedule future reviews. If you're not familiar with optimizing FSRS, it is best not to modify these default values.
 
 `desired_retention` is a value between 0 and 1 that sets the desired minimum retention rate for cards when scheduled with the scheduler. For example, with the default value of `desired_retention=0.9`, a card will be scheduled at a time in the future when the predicted probability of the user correctly recalling that card falls to 90%. A higher `desired_retention` rate will lead to more reviews and a lower rate will lead to fewer reviews.
 
@@ -147,6 +160,16 @@ scheduler = Scheduler(
 `maximum_interval` sets the cap for the maximum days into the future the scheduler is capable of scheduling cards. For example, if you never want the scheduler to schedule a card more than one year into the future, you'd set `Scheduler(maximum_interval=365)`.
 
 `enable_fuzzing`, if set to True, will apply a small amount of random 'fuzz' to calculated intervals. For example, a card that would've been due in 50 days, after fuzzing, might be due in 49, or 51 days.
+
+### Upgrading from version 6
+
+Version 7 of this package uses FSRS-7, which replaces FSRS-6.
+
+- **Parameters:** FSRS-7 has 34 parameters instead of 21. FSRS-6 parameters can't be converted: compute new ones with the [optimizer](#optimizer) or use the default parameters. A `Scheduler` that was serialized with FSRS-6 parameters can't be loaded.
+- **Cards:** Cards have a second stability, `card.stability_fast`. If you store the fields of your cards yourself, store this one too. Existing cards can still be loaded. To move them to FSRS-7, use [`reschedule_card`](#reschedule-cards-after-optimization) with their review logs. Without that, the missing value is estimated.
+- **Time:** FSRS-7 measures the time between reviews in fractions of a day instead of whole days. `get_card_retrievability` also changes within a day, and cards in the Review state can be due in less than a day. Longer intervals are still whole days.
+
+If you want to keep using FSRS-6, install `fsrs<7`.
 
 ### Timezone
 

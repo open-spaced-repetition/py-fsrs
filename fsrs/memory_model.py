@@ -83,7 +83,7 @@ _SLOW = 7
 _FAST = 15
 
 _SECOND = 1 / 86400  # in days
-_INTERVAL_ITERATIONS = 50
+_BISECTION_STEPS = 50
 
 
 class MemoryState(NamedTuple):
@@ -158,7 +158,7 @@ def interval(w: Sequence[float], state: MemoryState, desired_retention: float) -
     curve = _forgetting_curve(w, _clamp_state(state))
     low, high = math.log(_SECOND), math.log(STABILITY_MAX)
 
-    for _ in range(_INTERVAL_ITERATIONS):
+    for _ in range(_BISECTION_STEPS):
         middle = (low + high) / 2
         if curve(math.exp(middle)) > desired_retention:
             low = middle
@@ -166,6 +166,30 @@ def interval(w: Sequence[float], state: MemoryState, desired_retention: float) -
             high = middle
 
     return math.exp((low + high) / 2)
+
+
+def from_fsrs6(w: Sequence[float], stability: float, difficulty: float) -> MemoryState:
+    """
+    Estimates the memory state of a card that was last reviewed with FSRS-6.
+
+    FSRS-6's stability is the number of days until the retrievability falls to 90%.
+    This finds the state for which FSRS-7 predicts the same.
+    """
+
+    def state_at(log_stability: float) -> MemoryState:
+        slow = math.exp(log_stability)
+        return _clamp_state(MemoryState(slow, FAST_STABILITY_RATIO * slow, difficulty))
+
+    low, high = math.log(STABILITY_MIN), math.log(STABILITY_MAX)
+
+    for _ in range(_BISECTION_STEPS):
+        middle = (low + high) / 2
+        if retrievability(w, state_at(middle), stability) < 0.9:
+            low = middle
+        else:
+            high = middle
+
+    return state_at((low + high) / 2)
 
 
 def _initial_difficulty(w: Sequence[float], rating: Rating) -> float:

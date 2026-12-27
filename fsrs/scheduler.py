@@ -479,12 +479,13 @@ class Scheduler:
         assert card.stability is not None
         assert card.difficulty is not None
 
-        # a card that was last reviewed with FSRS-6 has no fast stability yet
-        stability_fast = card.stability_fast
-        if stability_fast is None:
-            stability_fast = memory_model.FAST_STABILITY_RATIO * card.stability
+        # the card was last reviewed with FSRS-6
+        if card.stability_fast is None:
+            return memory_model.from_fsrs6(
+                self.parameters, card.stability, card.difficulty
+            )
 
-        return MemoryState(card.stability, stability_fast, card.difficulty)
+        return MemoryState(card.stability, card.stability_fast, card.difficulty)
 
     def _update_memory_state(
         self, *, card: Card, rating: Rating, review_datetime: datetime

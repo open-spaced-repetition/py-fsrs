@@ -9,7 +9,7 @@ import torch
 
 from fsrs.card import Card
 from fsrs.memory_model import DEFAULT_PARAMETERS, LOWER_BOUNDS_PARAMETERS
-from fsrs.optimizer import Optimizer, _predict
+from fsrs.optimizer import Optimizer, _clamp_parameters, _predict
 from fsrs.review_log import Rating, ReviewLog
 from fsrs.scheduler import Scheduler
 
@@ -324,3 +324,61 @@ class TestOptimizer:
             torch.tensor(parameters, dtype=torch.float64), elapsed_days, ratings
         )
         assert torch.allclose(predictions, expected, rtol=1e-9, atol=0)
+
+    def test_only_first_reviews(self):
+        """
+        first reviews have nothing to predict, so the parameters should not change
+        """
+
+        review_logs = [
+            ReviewLog(
+                card_id=card_id,
+                rating=Rating.Good,
+                review_datetime=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                review_duration=None,
+            )
+            for card_id in range(600)
+        ]
+
+        optimal_parameters = Optimizer(review_logs).compute_optimal_parameters()
+
+        assert optimal_parameters == list(DEFAULT_PARAMETERS)
+
+    def test_batches(self):
+        """
+        each review except first ones is in one batch, up to 1024 reviews per card
+        """
+
+        review_logs = [
+            ReviewLog(
+                card_id=card_id,
+                rating=Rating.Good,
+                review_datetime=datetime(2026, 1, 1, tzinfo=timezone.utc)
+                + timedelta(days=day),
+                review_duration=None,
+            )
+            for card_id, num_reviews in enumerate([1, 2, 3, 100, 1500])
+            for day in range(num_reviews)
+        ]
+
+        batches = Optimizer(review_logs)._batches(recency_weights=False)
+
+        num_predictions = sum(batch.weights.sum().item() for batch in batches)
+        assert num_predictions == 1 + 2 + 99 + 1023
+
+    def test_clamp_parameters(self):
+        """
+        whatever the optimization step, the Scheduler accepts the parameters
+        """
+
+        rng = Random(42)
+
+        for _ in range(100):
+            parameters = [value + rng.uniform(-10, 10) for value in DEFAULT_PARAMETERS]
+            clamped = _clamp_parameters(
+                torch.tensor(parameters, dtype=torch.float64)
+            ).tolist()
+
+            Scheduler(parameters=clamped)  # this should not raise an exception
+            assert clamped[:4] == sorted(clamped[:4])
+            assert clamped[25] <= clamped[26]

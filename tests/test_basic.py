@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone, tzinfo
 import pytest
 
 from fsrs.card import Card, State
-from fsrs.memory_model import DEFAULT_PARAMETERS, STABILITY_MIN
+from fsrs.memory_model import DEFAULT_PARAMETERS, STABILITY_MIN, from_fsrs6
 from fsrs.review_log import Rating, ReviewLog
 from fsrs.scheduler import Scheduler
 
@@ -1320,6 +1320,47 @@ REFERENCE_HISTORIES = [
 ]
 # fmt: on
 
+# written by version 6.3.4 of this package: cards with their review logs
+# fmt: off
+FSRS6_SCHEDULER = '{"parameters": [0.212, 1.2931, 2.3065, 8.2956, 6.4133, 0.8334, 3.0194, 0.001, 1.8722, 0.1666, 0.796, 1.4835, 0.0614, 0.2629, 1.6483, 0.6014, 1.8729, 0.5425, 0.0912, 0.0658, 0.1542], "desired_retention": 0.9, "learning_steps": [60, 600], "relearning_steps": [600], "maximum_interval": 36500, "enable_fuzzing": false}'
+FSRS6_CARDS = [
+    (
+        '{"card_id": 1, "state": 1, "step": 0, "stability": null, "difficulty": null, "due": "2026-12-27T18:23:52.442788+00:00", "last_review": null}',
+        [
+        ],
+    ),
+    (
+        '{"card_id": 2, "state": 1, "step": 1, "stability": 2.3065, "difficulty": 2.118103970459016, "due": "2026-01-01T12:10:00+00:00", "last_review": "2026-01-01T12:00:00+00:00"}',
+        [
+            '{"card_id": 2, "rating": 3, "review_datetime": "2026-01-01T12:00:00+00:00", "review_duration": null}',
+        ],
+    ),
+    (
+        '{"card_id": 3, "state": 2, "step": null, "stability": 2.3065, "difficulty": 2.111214235785395, "due": "2026-01-03T12:10:00+00:00", "last_review": "2026-01-01T12:10:00+00:00"}',
+        [
+            '{"card_id": 3, "rating": 3, "review_datetime": "2026-01-01T12:00:00+00:00", "review_duration": null}',
+            '{"card_id": 3, "rating": 3, "review_datetime": "2026-01-01T12:10:00+00:00", "review_duration": null}',
+        ],
+    ),
+    (
+        '{"card_id": 4, "state": 3, "step": 0, "stability": 0.6077016626638644, "difficulty": 7.392238132342694, "due": "2026-01-03T12:20:00+00:00", "last_review": "2026-01-03T12:10:00+00:00"}',
+        [
+            '{"card_id": 4, "rating": 3, "review_datetime": "2026-01-01T12:00:00+00:00", "review_duration": null}',
+            '{"card_id": 4, "rating": 3, "review_datetime": "2026-01-01T12:10:00+00:00", "review_duration": null}',
+            '{"card_id": 4, "rating": 1, "review_datetime": "2026-01-03T12:10:00+00:00", "review_duration": null}',
+        ],
+    ),
+    (
+        '{"card_id": 5, "state": 2, "step": null, "stability": 153.00006571733257, "difficulty": 1.0, "due": "2026-07-20T12:00:00+00:00", "last_review": "2026-02-17T12:00:00+00:00"}',
+        [
+            '{"card_id": 5, "rating": 4, "review_datetime": "2026-01-01T12:00:00+00:00", "review_duration": null}',
+            '{"card_id": 5, "rating": 3, "review_datetime": "2026-01-09T12:00:00+00:00", "review_duration": null}',
+            '{"card_id": 5, "rating": 3, "review_datetime": "2026-02-17T12:00:00+00:00", "review_duration": null}',
+        ],
+    ),
+]
+# fmt: on
+
 
 def scheduler_without_steps(**kwargs) -> Scheduler:
     return Scheduler(
@@ -1431,42 +1472,49 @@ class TestMemoryModel:
         del card_dict["stability_fast"]
         assert Card.from_dict(card_dict).stability_fast is None
 
-    def test_fsrs6_parameters(self):
+    def test_fsrs6_scheduler(self):
         with pytest.raises(ValueError, match="FSRS-6"):
-            Scheduler(parameters=[0.5] * 21)
+            Scheduler.from_json(FSRS6_SCHEDULER)
 
-    def test_fsrs6_card(self):
-        """
-        Cards serialized by earlier versions of this package have no fast stability
-        """
-
+    @pytest.mark.parametrize("card_json, review_logs_json", FSRS6_CARDS)
+    def test_fsrs6_card(self, card_json, review_logs_json):
         scheduler = scheduler_without_steps()
-        card = Card.from_dict(
-            {
-                "card_id": 1,
-                "state": 2,
-                "step": None,
-                "stability": 10.0,
-                "difficulty": 5.0,
-                "due": (START + timedelta(days=10)).isoformat(),
-                "last_review": START.isoformat(),
-            }
-        )
+        card = Card.from_json(card_json)
         assert card.stability_fast is None
 
-        # without the review logs, it is estimated
-        assert 0 < scheduler.get_card_retrievability(card, card.due) < 1
+        # without the review logs, the memory state is estimated
+        if card.stability is not None:
+            assert scheduler.get_card_retrievability(
+                card, card.last_review + timedelta(days=card.stability)
+            ) == pytest.approx(0.9, abs=1e-6)
         reviewed, _ = scheduler.review_card(card, Rating.Good, card.due)
         assert reviewed.stability_fast is not None
+        assert Card.from_json(reviewed.to_json()) == reviewed
 
         # with them, the card is as if it had always been scheduled with FSRS-7
-        review_logs = [
-            ReviewLog(1, rating, START + timedelta(days=days), None)
-            for rating, days in ((Rating.Good, 0), (Rating.Hard, 2), (Rating.Good, 5))
-        ]
-        expected = Card(card_id=1)
+        review_logs = [ReviewLog.from_json(log) for log in review_logs_json]
+        expected = Card(card_id=card.card_id, due=card.due)
         for review_log in review_logs:
             expected, _ = scheduler.review_card(
                 expected, review_log.rating, review_log.review_datetime
             )
         assert scheduler.reschedule_card(card, review_logs) == expected
+
+    @pytest.mark.parametrize(
+        "stability, expected",  # computed with fsrs-rs
+        [(0.5, 2.002106), (20, 13.70686), (150, 69.55083)],
+    )
+    def test_fsrs6_memory_state(self, stability, expected):
+        state = from_fsrs6(DEFAULT_PARAMETERS, stability, 5)
+        assert state.stability == pytest.approx(expected, rel=1e-4)
+        assert state.stability_fast == pytest.approx(0.8 * expected, rel=1e-4)
+        assert state.difficulty == 5
+
+    def test_review_before_last_review(self):
+        scheduler = scheduler_without_steps()
+        card, _ = scheduler.review_card(Card(), Rating.Good, START)
+
+        earlier, _ = scheduler.review_card(card, Rating.Good, START - timedelta(days=3))
+        same_time, _ = scheduler.review_card(card, Rating.Good, START)
+        assert earlier.stability == same_time.stability
+        assert earlier.difficulty == same_time.difficulty

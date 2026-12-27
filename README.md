@@ -166,7 +166,7 @@ scheduler = Scheduler(
 Version 7 of this package uses FSRS-7, which replaces FSRS-6.
 
 - **Parameters:** FSRS-7 has 34 parameters instead of 21. FSRS-6 parameters can't be converted: compute new ones with the [optimizer](#optimizer) or use the default parameters. A `Scheduler` that was serialized with FSRS-6 parameters can't be loaded.
-- **Cards:** Cards have a second stability, `card.stability_fast`. If you store the fields of your cards yourself, store this one too. Existing cards can still be loaded. To move them to FSRS-7, use [`reschedule_card`](#reschedule-cards-after-optimization) with their review logs. Without that, the missing value is estimated.
+- **Cards:** Cards have a second stability, `card.stability_fast`. If you store the fields of your cards yourself, store this one too. Existing cards can still be loaded. To move them to FSRS-7, use [`reschedule_card`](#reschedule-cards-after-optimization) with their review logs. Without that, their memory state is estimated: they keep their due date, and their retrievability is still 90% after `card.stability` days.
 - **Time:** FSRS-7 measures the time between reviews in fractions of a day instead of whole days. `get_card_retrievability` also changes within a day, and cards in the Review state can be due in less than a day. Longer intervals are still whole days.
 
 If you want to keep using FSRS-6, install `fsrs<7`.

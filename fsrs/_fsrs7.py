@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from math import exp, expm1, isfinite, log
+from math import exp, expm1, log
+from struct import pack, unpack
 from typing import NamedTuple
 
 from fsrs.rating import Rating
@@ -39,6 +40,16 @@ class MemoryState(NamedTuple):
 
 def _stability(value: float) -> float:
     return min(max(value, S_MIN), S_MAX)
+
+
+def _bounded_parameter(index: int, value: float, low: float, high: float) -> float:
+    if low <= value <= high:
+        return value
+    # Rust optimizes in f32. Only accept the exact f32 image of the endpoint.
+    bound = low if value < low else high
+    if value == unpack("f", pack("f", bound))[0]:
+        return bound
+    raise ValueError(f"parameters[{index}] must be between {low} and {high}")
 
 
 class Curve:
@@ -100,10 +111,10 @@ class Curve:
 
 class FSRS7:
     def __init__(self, parameters: tuple[float, ...]) -> None:
-        for i, (p, (low, high)) in enumerate(zip(parameters, _BOUNDS, strict=True)):
-            if not isfinite(p) or not low <= p <= high:
-                raise ValueError(f"parameters[{i}] must be between {low} and {high}")
-        w = self.parameters = parameters
+        w = self.parameters = tuple(
+            _bounded_parameter(i, float(p), low, high)
+            for i, (p, (low, high)) in enumerate(zip(parameters, _BOUNDS, strict=True))
+        )
         if not w[0] <= w[1] <= w[2] <= w[3] or w[25] > w[26]:
             raise ValueError("Expected ordered initial stabilities and recall bases")
         self.log_base = log(w[25])

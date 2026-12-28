@@ -189,6 +189,7 @@ class Scheduler:
             if not 0 < desired_retention <= 1 or not 1 <= maximum_interval < math.inf:
                 raise ValueError("Invalid desired retention or maximum interval")
             self._fsrs7 = FSRS7(self.parameters)
+            self.parameters = self._fsrs7.parameters
         else:
             self._validate_parameters(parameters=self.parameters)
             self._DECAY = -self.parameters[20]
@@ -239,7 +240,7 @@ class Scheduler:
             float: The retrievability of the Card object.
         """
 
-        if self._fsrs7 is not None or card._memory is not None:
+        if self._fsrs7 is not None or card._traces is not None:
             self._check_model(card)
         if card.last_review is None or card.stability is None:
             return 0
@@ -248,9 +249,10 @@ class Scheduler:
             current_datetime = datetime.now(timezone.utc)
 
         if self._fsrs7 is not None:
-            assert card._memory is not None
+            memory = card._memory
+            assert memory is not None
             elapsed = self._elapsed_days(card, current_datetime)
-            return Curve(self._fsrs7, card._memory).recall(elapsed)[0]
+            return Curve(self._fsrs7, memory).recall(elapsed)[0]
 
         days = (current_datetime - card.last_review).days
         if days < 1:
@@ -290,7 +292,7 @@ class Scheduler:
                 raise ValueError("datetime must be timezone-aware and set to UTC")
             review_datetime = review_datetime.astimezone(timezone.utc)
 
-        if self._fsrs7 is not None or card._memory is not None:
+        if self._fsrs7 is not None or card._traces is not None:
             self._check_model(card)
         card = copy(card)
 
@@ -366,7 +368,7 @@ class Scheduler:
         if not final:
             # During replay only the learning state can affect the next step.
             # A decreasing curve crosses the target before day one iff R(1) < target.
-            card._memory = memory
+            card._set_memory(memory, None)
             if step is None and card.state != State.Review:
                 curve = Curve(self._fsrs7, memory)
                 target = max(self.desired_retention, 0.0001)
@@ -447,15 +449,19 @@ class Scheduler:
         ):
             raise ValueError("Migration requires a positive S90 and a valid difficulty")
         if self._fsrs7 is not None:
-            ratio = (
-                card._memory.fast / card._memory.slow
-                if card._memory is not None
-                else 0.8
-            )
+            previous = card._memory
+            # A bounded interval can be an approximate inverse of recall.
+            # Keep the exact traces if this model already yields the saved S90.
+            if (
+                previous is not None
+                and Curve(self._fsrs7, previous).interval(0.9) == card.stability
+            ):
+                return migrated
+            ratio = previous.fast / previous.slow if previous is not None else 0.8
             memory = self._fsrs7.calibrate(card.stability, card.difficulty, ratio)
             migrated._set_memory(memory, card.stability)
         else:
-            migrated._memory = None
+            migrated._traces = None
             if migrated.step is None:
                 migrated.state = State.Review
         return migrated

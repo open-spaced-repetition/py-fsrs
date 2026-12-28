@@ -108,6 +108,8 @@ print(card.model_version, card.stability)  # 7, about 4.78 days
 
 `card.stability` is the time in days to 90% recall (S90) in both models. Learning steps, rounding, fuzzing and a different target retention can all make the scheduled interval different from S90. FSRS-7 also stores `stability_internal` (slow trace) and `stability_fast` (fast trace). Either trace can be larger. Use `scheduler.get_card_retrievability(card)` to evaluate the full curve. Keep all the fields together when saving cards.
 
+`dataclasses.replace(card, due=new_due)` preserves both traces. If you edit `card.difficulty`, recall and the next review use the new value immediately. The stored S90 still reflects the last review or migration. To keep that S90 with the new difficulty, use `card = scheduler.migrate_card(card)`.
+
 FSRS-7 uses the actual time between reviews, including fractions of a day. Model intervals shorter than one day are scheduled in whole seconds with a minimum of one second and no fuzzing. A short Easy finishes the configured steps but can leave a card in Learning or Relearning with `step=None`. Hard, Good and Easy then use the model, while Again restarts the configured steps. When studying ahead, Easy can be shorter than a fixed Good step.
 
 #### Switching models or weights
@@ -167,6 +169,8 @@ scheduler = Scheduler(
 #### Explanation of parameters
 
 `parameters` selects the model and its weights. Pass 21 values for FSRS-6 or 34 for FSRS-7. The package exports `FSRS6_DEFAULT_PARAMETERS` and `FSRS7_DEFAULT_PARAMETERS`.
+
+When importing FSRS-7 weights from Rust, the scheduler accepts the exact `f32` representation of a parameter bound and restores the bound if rounding put the value just outside the valid range. Other out-of-range values raise `ValueError`.
 
 `desired_retention` is a value between 0 and 1 that sets the desired minimum retention rate for cards when scheduled with the scheduler. For example, with the default value of `desired_retention=0.9`, a card will be scheduled at a time in the future when the predicted probability of the user correctly recalling that card falls to 90%. A higher `desired_retention` rate will lead to more reviews and a lower rate will lead to fewer reviews.
 

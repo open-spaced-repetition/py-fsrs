@@ -66,7 +66,7 @@ class Card:
     difficulty: float | None
     due: datetime
     last_review: datetime | None
-    _memory: MemoryState | None = field(default=None, init=False)
+    _traces: tuple[float, float] | None = field(default=None, kw_only=True, repr=False)
 
     def __init__(
         self,
@@ -81,7 +81,18 @@ class Card:
         model_version: int | None = None,
         stability_internal: float | None = None,
         stability_fast: float | None = None,
+        _traces: tuple[float, float] | None = None,
     ) -> None:
+        # dataclasses.replace passes the stored fields to this constructor.
+        if _traces is not None:
+            if (
+                model_version is not None
+                or stability_internal is not None
+                or stability_fast is not None
+            ):
+                raise ValueError("Conflicting FSRS-7 traces")
+            model_version = 7
+            stability_internal, stability_fast = _traces
         if model_version == 7:
             if (
                 stability is None
@@ -97,7 +108,7 @@ class Card:
                 raise ValueError(
                     "FSRS-7 requires a valid S90, both traces and difficulty"
                 )
-            self._memory = MemoryState(stability_internal, stability_fast, difficulty)
+            self._traces = (stability_internal, stability_fast)
         elif (
             model_version not in (6, None)
             or stability_internal is not None
@@ -129,20 +140,28 @@ class Card:
 
     @property
     def model_version(self) -> int | None:
-        if self._memory is not None:
+        if self._traces is not None:
             return 7
         return 6 if self.stability is not None else None
 
     @property
     def stability_internal(self) -> float | None:
-        return self._memory.slow if self._memory is not None else self.stability
+        return self._traces[0] if self._traces is not None else self.stability
 
     @property
     def stability_fast(self) -> float | None:
-        return self._memory.fast if self._memory is not None else None
+        return self._traces[1] if self._traces is not None else None
 
-    def _set_memory(self, memory: MemoryState, s90: float) -> None:
-        self._memory = memory
+    @property
+    def _memory(self) -> MemoryState | None:
+        if self._traces is None:
+            return None
+        if self.difficulty is None or not 1 <= self.difficulty <= 10:
+            raise ValueError("FSRS-7 difficulty must be between 1 and 10")
+        return MemoryState(self._traces[0], self._traces[1], self.difficulty)
+
+    def _set_memory(self, memory: MemoryState, s90: float | None) -> None:
+        self._traces = (memory.slow, memory.fast)
         self.stability = s90
         self.difficulty = memory.difficulty
 
@@ -163,10 +182,9 @@ class Card:
             "due": self.due.isoformat(),
             "last_review": self.last_review.isoformat() if self.last_review else None,
         }
-        if self._memory is not None:
+        if self._traces is not None:
             data["model_version"] = 7
-            data["stability_internal"] = self._memory.slow
-            data["stability_fast"] = self._memory.fast
+            data["stability_internal"], data["stability_fast"] = self._traces
         return data
 
     @classmethod

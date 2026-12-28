@@ -1524,3 +1524,45 @@ class TestFSRS7:
         params[index] = value
         with pytest.raises(ValueError):
             Scheduler(params)
+
+    def test_retention_limits(self):
+        with pytest.raises(ValueError):
+            Scheduler(FSRS7_DEFAULT_PARAMETERS, desired_retention=0)
+        # Even at the model's upper time bound the target is unreachable.
+        scheduler = Scheduler(
+            FSRS7_DEFAULT_PARAMETERS, desired_retention=0.01, enable_fuzzing=False
+        )
+        card, _ = scheduler.review_card(Card(card_id=1), Rating.Easy, self.start)
+        assert card.due == self.start + timedelta(days=36500)
+        with pytest.raises(ValueError, match="UTC"):
+            scheduler.get_card_retrievability(card, self.start.replace(tzinfo=None))
+
+    def test_migration_limits(self):
+        six, seven = Scheduler(), Scheduler(FSRS7_DEFAULT_PARAMETERS)
+        new = Card(card_id=1)
+        assert seven.migrate_card(new) == new
+        with pytest.raises(ValueError, match="difficulty"):
+            seven.migrate_card(Card(stability=1, card_id=1))
+        with pytest.raises(ValueError, match="preserve S90"):
+            seven.migrate_card(Card(stability=1e-20, difficulty=5, card_id=1))
+
+        first, _ = seven.review_card(new, Rating.Again, self.start)
+        easy, _ = seven.review_card(
+            first, Rating.Easy, self.start + timedelta(seconds=1)
+        )
+        migrated = six.migrate_card(easy)
+        assert migrated.state == State.Review and migrated.step is None
+        assert migrated.due == easy.due and migrated.stability == easy.stability
+        assert (
+            six.get_card_retrievability(migrated, self.start + timedelta(days=2)) < 0.9
+        )
+
+    @pytest.mark.parametrize("invalid", [0, 5])
+    def test_invalid_review(self, invalid):
+        scheduler = Scheduler(FSRS7_DEFAULT_PARAMETERS)
+        card = Card(card_id=1)
+        with pytest.raises(ValueError, match="rating"):
+            scheduler.review_card(card, invalid, self.start)
+        card.state = invalid
+        with pytest.raises(ValueError, match="card state"):
+            scheduler.review_card(card, Rating.Good, self.start)

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from fsrs.card import Card
 from fsrs.rating import Rating
 from fsrs.review_log import ReviewLog
-from fsrs.scheduler import Scheduler
+from fsrs.scheduler import FSRS6_DEFAULT_PARAMETERS, FSRS7_DEFAULT_PARAMETERS, Scheduler
 from fsrs.state import State
 
 if TYPE_CHECKING:
@@ -27,4 +27,13 @@ def __getattr__(name: str) -> type:
     raise AttributeError
 
 
-__all__ = ["Card", "Optimizer", "Rating", "ReviewLog", "Scheduler", "State"]
+__all__ = [
+    "FSRS6_DEFAULT_PARAMETERS",
+    "FSRS7_DEFAULT_PARAMETERS",
+    "Card",
+    "Optimizer",
+    "Rating",
+    "ReviewLog",
+    "Scheduler",
+    "State",
+]

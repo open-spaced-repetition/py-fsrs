@@ -9,7 +9,7 @@ import pytest
 from fsrs.card import Card
 from fsrs.optimizer import Optimizer
 from fsrs.review_log import Rating, ReviewLog
-from fsrs.scheduler import DEFAULT_PARAMETERS, Scheduler
+from fsrs.scheduler import DEFAULT_PARAMETERS, FSRS7_DEFAULT_PARAMETERS, Scheduler
 
 test_optimal_parameters = [
     0.12340357383516173,
@@ -232,13 +232,17 @@ class TestOptimizer:
         with pytest.raises(ValueError, match=message):
             Optimizer(logs).compute_optimal_retention(parameters=DEFAULT_PARAMETERS)
 
-    def test_optimal_retention_few_review_logs(self):
+    @pytest.mark.parametrize(
+        "parameters, message",
+        [(DEFAULT_PARAMETERS, "at least 512"), (FSRS7_DEFAULT_PARAMETERS, "FSRS-6")],
+    )
+    def test_invalid_optimal_retention_inputs(self, parameters, message):
         review_logs = get_revlogs()
         few_revlogs = review_logs[:100]
 
         optimizer = Optimizer(few_revlogs)
-        with pytest.raises(ValueError):
-            _ = optimizer.compute_optimal_retention(parameters=DEFAULT_PARAMETERS)
+        with pytest.raises(ValueError, match=message):
+            _ = optimizer.compute_optimal_retention(parameters=parameters)
 
     def test_optimal_retention_no_review_duration(self):
         review_logs = get_revlogs()

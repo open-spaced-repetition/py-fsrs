@@ -12,13 +12,15 @@ Classes:
 from __future__ import annotations
 
 import json
+import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TypedDict
 
-from typing_extensions import Self
+from typing_extensions import NotRequired, Self
 
+from fsrs._fsrs7 import S_MAX, S_MIN, MemoryState
 from fsrs.state import State
 
 
@@ -34,6 +36,9 @@ class CardDict(TypedDict):
     difficulty: float | None
     due: str
     last_review: str | None
+    model_version: NotRequired[int]
+    stability_internal: NotRequired[float]
+    stability_fast: NotRequired[float]
 
 
 @dataclass(init=False)
@@ -44,8 +49,11 @@ class Card:
     Attributes:
         card_id: The id of the card. Defaults to the epoch milliseconds of when the card was created.
         state: The card's current learning state.
-        step: The card's current learning or relearning step or None if the card is in the Review state.
-        stability: Core mathematical parameter used for future scheduling.
+        step: Index of the configured step, or None when no fixed steps remain.
+        stability: Days to 90% recall (S90), before rounding, steps or fuzzing.
+        stability_internal: Slow stability used by the model.
+        stability_fast: Fast stability for FSRS-7.
+        model_version: Version of the memory state, or None for a new card.
         difficulty: Core mathematical parameter used for future scheduling.
         due: The date and time when the card is due next.
         last_review: The date and time of the card's last review.
@@ -58,6 +66,7 @@ class Card:
     difficulty: float | None
     due: datetime
     last_review: datetime | None
+    _traces: tuple[float, float] | None = field(default=None, kw_only=True, repr=False)
 
     def __init__(
         self,
@@ -68,7 +77,45 @@ class Card:
         difficulty: float | None = None,
         due: datetime | None = None,
         last_review: datetime | None = None,
+        *,
+        model_version: int | None = None,
+        stability_internal: float | None = None,
+        stability_fast: float | None = None,
+        _traces: tuple[float, float] | None = None,
     ) -> None:
+        # dataclasses.replace passes the stored fields to this constructor.
+        if _traces is not None:
+            if (
+                model_version is not None
+                or stability_internal is not None
+                or stability_fast is not None
+            ):
+                raise ValueError("Conflicting FSRS-7 traces")
+            model_version = 7
+            stability_internal, stability_fast = _traces
+        if model_version == 7:
+            if (
+                stability is None
+                or not math.isfinite(stability)
+                or stability <= 0
+                or stability_internal is None
+                or not S_MIN <= stability_internal <= S_MAX
+                or stability_fast is None
+                or not S_MIN <= stability_fast <= S_MAX
+                or difficulty is None
+                or not 1 <= difficulty <= 10
+            ):
+                raise ValueError(
+                    "FSRS-7 requires a valid S90, both traces and difficulty"
+                )
+            self._traces = (stability_internal, stability_fast)
+        elif (
+            model_version not in (6, None)
+            or stability_internal is not None
+            or stability_fast is not None
+        ):
+            raise ValueError("Unexpected model version or traces on an FSRS-6 card")
+
         if card_id is None:
             # epoch milliseconds of when the card was created
             card_id = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -78,7 +125,7 @@ class Card:
 
         self.state = state
 
-        if self.state == State.Learning and step is None:
+        if self.state == State.Learning and step is None and model_version != 7:
             step = 0
         self.step = step
 
@@ -91,6 +138,33 @@ class Card:
 
         self.last_review = last_review
 
+    @property
+    def model_version(self) -> int | None:
+        if self._traces is not None:
+            return 7
+        return 6 if self.stability is not None else None
+
+    @property
+    def stability_internal(self) -> float | None:
+        return self._traces[0] if self._traces is not None else self.stability
+
+    @property
+    def stability_fast(self) -> float | None:
+        return self._traces[1] if self._traces is not None else None
+
+    @property
+    def _memory(self) -> MemoryState | None:
+        if self._traces is None:
+            return None
+        if self.difficulty is None or not 1 <= self.difficulty <= 10:
+            raise ValueError("FSRS-7 difficulty must be between 1 and 10")
+        return MemoryState(self._traces[0], self._traces[1], self.difficulty)
+
+    def _set_memory(self, memory: MemoryState, s90: float | None) -> None:
+        self._traces = (memory.slow, memory.fast)
+        self.stability = s90
+        self.difficulty = memory.difficulty
+
     def to_dict(self) -> CardDict:
         """
         Returns a dictionary representation of the Card object.
@@ -99,7 +173,7 @@ class Card:
             CardDict: A dictionary representation of the Card object.
         """
 
-        return {
+        data: CardDict = {
             "card_id": self.card_id,
             "state": self.state.value,
             "step": self.step,
@@ -108,6 +182,10 @@ class Card:
             "due": self.due.isoformat(),
             "last_review": self.last_review.isoformat() if self.last_review else None,
         }
+        if self._traces is not None:
+            data["model_version"] = 7
+            data["stability_internal"], data["stability_fast"] = self._traces
+        return data
 
     @classmethod
     def from_dict(cls, source_dict: CardDict) -> Self:
@@ -125,6 +203,9 @@ class Card:
             card_id=int(source_dict["card_id"]),
             state=State(int(source_dict["state"])),
             step=source_dict["step"],
+            model_version=source_dict.get("model_version"),
+            stability_internal=source_dict.get("stability_internal"),
+            stability_fast=source_dict.get("stability_fast"),
             stability=(
                 float(source_dict["stability"]) if source_dict["stability"] else None
             ),

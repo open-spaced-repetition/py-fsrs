@@ -633,6 +633,11 @@ try:
         def compute_optimal_retention(
             self, parameters: tuple[float, ...] | list[float]
         ) -> list[float]:
+            if len(parameters) != len(DEFAULT_PARAMETERS):
+                raise ValueError(
+                    "The optimizer currently supports FSRS-6 parameters only"
+                )
+
             def _validate_review_logs() -> None:
                 if len(self.review_logs) < 512:
                     raise ValueError(

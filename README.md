@@ -94,6 +94,38 @@ print(f"Card due in {time_delta.seconds} seconds")
 
 ## Usage
 
+### Choosing FSRS-6 or FSRS-7
+
+`Scheduler()` still uses FSRS-6. To try FSRS-7, pass its 34 weights explicitly. Both models run without the optional optimizer dependencies.
+
+```python
+from fsrs import Card, Rating, Scheduler, FSRS7_DEFAULT_PARAMETERS
+
+scheduler = Scheduler(parameters=FSRS7_DEFAULT_PARAMETERS)
+card, log = scheduler.review_card(Card(), Rating.Good)
+print(card.model_version, card.stability)  # 7, about 4.78 days
+```
+
+`card.stability` is the time in days to 90% recall (S90) in both models. Learning steps, rounding, fuzzing and a different target retention can all make the scheduled interval different from S90. FSRS-7 also stores `stability_internal` (slow trace) and `stability_fast` (fast trace). Either trace can be larger. Use `scheduler.get_card_retrievability(card)` to evaluate the full curve. Keep all the fields together when saving cards.
+
+`dataclasses.replace(card, due=new_due)` preserves both traces. If you edit `card.difficulty`, recall and the next review use the new value immediately. The stored S90 still reflects the last review or migration. To keep that S90 with the new difficulty, use `card = scheduler.migrate_card(card)`.
+
+FSRS-7 uses the actual time between reviews, including fractions of a day. Model intervals shorter than one day are scheduled in whole seconds with a minimum of one second and no fuzzing. A short Easy finishes the configured steps but can leave a card in Learning or Relearning with `step=None`. Hard, Good and Easy then use the model, while Again restarts the configured steps. When studying ahead, Easy can be shorter than a fixed Good step.
+
+#### Switching models or weights
+
+Old card JSON still loads as FSRS-6. New cards acquire a model version on their first review. Keep the scheduler parameters with your collection. After changing weights, replay each card's full history with the new scheduler, even if the version stays the same.
+
+```python
+# Use the review logs for this card only.
+updated = scheduler.reschedule_card(card, review_logs)
+
+# If the history is unavailable, estimate the state from S90 and difficulty.
+estimated = scheduler.migrate_card(card)
+```
+
+Both operations return a copy. Replay recomputes the due date. Migration preserves the due date and fits the new curve at 90% recall. Other recall probabilities can change. If no fit is possible within the model bounds, migration raises `ValueError`. A scheduler rejects cards from another model until you explicitly replay or migrate them. Older versions of py-fsrs can discard FSRS-7 traces when saving a card.
+
 ### Custom parameters
 
 You can initialize the FSRS scheduler with your own custom parameters.
@@ -136,7 +168,9 @@ scheduler = Scheduler(
 
 #### Explanation of parameters
 
-`parameters` are a set of 21 model weights that affect how the FSRS scheduler will schedule future reviews. If you're not familiar with optimizing FSRS, it is best not to modify these default values.
+`parameters` selects the model and its weights. Pass 21 values for FSRS-6 or 34 for FSRS-7. The package exports `FSRS6_DEFAULT_PARAMETERS` and `FSRS7_DEFAULT_PARAMETERS`.
+
+When importing FSRS-7 weights from Rust, the scheduler accepts the exact `f32` representation of a parameter bound and restores the bound if rounding put the value just outside the valid range. Other out-of-range values raise `ValueError`.
 
 `desired_retention` is a value between 0 and 1 that sets the desired minimum retention rate for cards when scheduled with the scheduler. For example, with the default value of `desired_retention=0.9`, a card will be scheduled at a time in the future when the predicted probability of the user correctly recalling that card falls to 90%. A higher `desired_retention` rate will lead to more reviews and a lower rate will lead to fewer reviews.
 
@@ -182,6 +216,8 @@ review_log = ReviewLog.from_json(review_log_json)
 ```
 
 ## Optimizer (optional)
+
+The optimizer currently supports FSRS-6 only.
 
 If you have a collection of `ReviewLog` objects, you can optionally reuse them to compute an optimal set of parameters for the `Scheduler` to make it more accurate at scheduling reviews. You can also compute an optimal retention rate to reduce the future workload of your reviews.
 

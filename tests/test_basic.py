@@ -1,12 +1,16 @@
 import json
 import random
 import re
+import struct
 import sys
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone, tzinfo
 
 import pytest
 
+from fsrs import FSRS6_DEFAULT_PARAMETERS, FSRS7_DEFAULT_PARAMETERS
+from fsrs._fsrs7 import Curve
 from fsrs.card import Card, State
 from fsrs.review_log import Rating, ReviewLog
 from fsrs.scheduler import DEFAULT_PARAMETERS, STABILITY_MIN, Scheduler
@@ -1337,3 +1341,374 @@ class TestPyFSRS:
     def test_import_non_existent_module(self):
         with pytest.raises(ImportError):
             from fsrs import NotAModule  # noqa: F401 (linter: unused import)
+
+
+class TestFSRS7:
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    @pytest.mark.parametrize(
+        "index,bound",
+        [
+            (0, 0.0001),
+            (1, 0.0001),
+            (2, 0.0001),
+            (3, 0.0001),
+            (10, 0.01),
+            (23, 0.01),
+            (24, 0.01),
+            (27, 0.01),
+            (8, 1.2),
+            (25, 0.85),
+            (26, 0.99),
+            (30, 1.1),
+            (32, 0.6),
+            (33, 0.6),
+        ],
+    )
+    def test_rust_parameter_bounds(self, index, bound):
+        parameters = list(FSRS7_DEFAULT_PARAMETERS)
+        if index < 4:
+            parameters[:index] = [bound] * index
+        # A Rust optimizer can emit the nearest f32 on the outside of a bound.
+        bits = struct.unpack("I", struct.pack("f", bound))[0]
+        parameters[index] = struct.unpack("f", struct.pack("I", bits))[0]
+        scheduler = Scheduler(parameters)
+        assert scheduler.parameters[index] == bound
+        assert Scheduler.from_json(scheduler.to_json()) == scheduler
+
+        outside = bits + (1 if parameters[index] > bound else -1)
+        parameters[index] = struct.unpack("f", struct.pack("I", outside))[0]
+        with pytest.raises(ValueError, match=rf"parameters\[{index}\]"):
+            Scheduler(parameters)
+
+    def test_difficulty_round_trip(self):
+        scheduler = Scheduler(FSRS7_DEFAULT_PARAMETERS, enable_fuzzing=False)
+        card, _ = scheduler.review_card(Card(card_id=1), Rating.Good, self.start)
+        when = self.start + timedelta(days=5)
+        original = scheduler.get_card_retrievability(card, when)
+        card.difficulty = 9
+        restored = Card.from_json(card.to_json())
+        recall = scheduler.get_card_retrievability(card, when)
+        assert recall != original
+        assert recall == scheduler.get_card_retrievability(restored, when)
+        assert scheduler.review_card(card, Rating.Good, when) == scheduler.review_card(
+            restored, Rating.Good, when
+        )
+        card.difficulty = 11
+        with pytest.raises(ValueError, match="difficulty"):
+            scheduler.get_card_retrievability(card, when)
+
+    def test_replace_preserves_memory(self):
+        scheduler = Scheduler(FSRS7_DEFAULT_PARAMETERS, enable_fuzzing=False)
+        first, _ = scheduler.review_card(Card(card_id=1), Rating.Again, self.start)
+        card, _ = scheduler.review_card(
+            first, Rating.Easy, self.start + timedelta(seconds=1)
+        )
+        due = card.due + timedelta(minutes=5)
+        copied = replace(card, due=due)
+        assert copied.model_version == 7
+        assert copied.step is None and copied.state == State.Learning
+        assert copied.to_dict() == {**card.to_dict(), "due": due.isoformat()}
+        assert scheduler.review_card(copied, Rating.Good, due) == scheduler.review_card(
+            card, Rating.Good, due
+        )
+        with pytest.raises(ValueError, match="Conflicting"):
+            replace(card, model_version=6)
+        six, _ = Scheduler().review_card(Card(card_id=1), Rating.Good, self.start)
+        assert replace(six) == six
+
+    def test_migration_at_minimum_stability(self):
+        scheduler = Scheduler(FSRS7_DEFAULT_PARAMETERS)
+        card = Card(card_id=1, due=self.start)
+        for _ in range(27):
+            card, _ = scheduler.review_card(card, Rating.Again, card.due)
+        assert card.stability_internal == card.stability_fast == 0.0001
+        assert scheduler.migrate_card(card) == card
+
+        # Changing a growth parameter leaves the forgetting curve unchanged.
+        params = list(FSRS7_DEFAULT_PARAMETERS)
+        params[7] += 0.1
+        assert Scheduler(params).migrate_card(card) == card
+
+        # A genuinely unattainable target must still fail.
+        first, _ = scheduler.review_card(Card(card_id=1), Rating.Again, self.start)
+        params[25] = 0.85
+        with pytest.raises(ValueError, match="preserve S90"):
+            Scheduler(params).migrate_card(first)
+
+    # fsrs-rs 9fb0392, FSRS::new with the listed overrides. Carry the selected
+    # next_states_with_elapsed_days memory into the next row. Columns are
+    # rating, seconds, pre-review R, slow, fast, D, intervals at 70/90/97%.
+    # fmt: off
+    custom_histories = (
+        (
+            {8: 0.5, 14: 2.0, 29: 0.3},
+            [
+                (3, 0, 0.0, 3.9221, 3.13768, 3.5307243, 270.82022, 6.934984, 0.07219967),
+                (2, 43200, 0.95854765, 4.82383, 74.27454, 6.1169777, 252.53899, 7.73044, 0.92320085),
+                (4, 86400, 0.9685972, 6.3612275, 192.05057, 4.4859614, 545.0947, 17.139587, 2.493888),
+                (1, 604800, 0.9401161, 1.7050927, 0.83849835, 9.087536, 5.5253725, 0.0061449953, 0.00016634438),
+                (3, 60, 0.9418508, 2.0427895, 3.7767243, 8.9989605, 18.390144, 0.24970391, 0.001989663),
+            ],
+        ),
+        (
+            {23: 0.01, 25: 0.2},
+            [
+                (3, 0, 0.0, 3.9221, 3.13768, 3.5307243, 370.88272, 8.701794, 0.008084295),
+                (2, 43200, 0.9620699, 5.55216, 28.596813, 6.1169777, 281.77652, 6.3121457, 2.2020695e-5),
+                (4, 86400, 0.9495998, 8.712567, 87.917366, 4.4859614, 712.4518, 18.468872, 1.0169618),
+                (1, 604800, 0.9371439, 2.1521988, 0.5259369, 9.0742655, 36.573135, 0.3015344, 9.557683e-16),
+                (3, 60, 0.92603415, 2.8730521, 5.670181, 8.985824, 56.723843, 0.69997823, 2.5180661e-15),
+            ],
+        ),
+    )
+    # fmt: on
+    @pytest.mark.parametrize(
+        "overrides,history",
+        custom_histories,
+        ids=["growth-and-mix", "fast-exponent-cap"],
+    )
+    @pytest.mark.parametrize("retention", [0.7, 0.9, 0.97])
+    def test_rust_custom_weights(self, overrides, history, retention):
+        parameters = list(FSRS7_DEFAULT_PARAMETERS)
+        for index, value in overrides.items():
+            parameters[index] = value
+        scheduler = Scheduler(parameters, retention, (), (), enable_fuzzing=False)
+        rows = [
+            (*state, s90, {0.7: s70, 0.9: s90, 0.97: s97}[retention])
+            for *state, s70, s90, s97 in history
+        ]
+        self._check_rust_history(scheduler, rows)
+
+    def test_rust_history(self):
+        # fsrs-rs 9fb0392: next_states_with_elapsed_days, with the selected
+        # memory carried forward. Columns: rating, seconds, pre-review R,
+        # slow, fast, D, S90, raw interval at 85%. Rust uses f32.
+        # fmt: off
+        history = [
+            (1, 0, 0.0, 0.1104, 0.08832, 6.1686, 3.8275626e-5, 0.00012021269),
+            (4, 1, 0.94732344, 0.1754895, 1.2250855, 4.557968, 0.0012088841, 0.005727028),
+            (3, 300, 0.86548394, 0.5487397, 22.120281, 4.5146885, 0.10093482, 0.45986193),
+            (2, 43200, 0.84656245, 1.4178884, 92.99076, 6.6927185, 0.46821436, 1.4953657),
+            (1, 86400, 0.86922085, 0.545651, 0.4365208, 9.223747, 0.00046705297, 0.0024731113),
+            (1, 0, 0.99999, 0.2096807, 0.015195666, 9.825235, 5.506376e-6, 1.634103e-5),
+            (3, 90, 0.69953465, 0.41459438, 2.6462805, 9.729283, 0.0019529574, 0.0073589394),
+            (3, 172800, 0.59674126, 1.0497451, 27.473309, 9.634291, 0.053739328, 0.20879708),
+            (4, 1209600, 0.6210138, 2.6446893, 86.04067, 9.392181, 0.45984194, 1.4810326),
+            (1, 31536000, 0.54922175, 1.1888734, 0.95109874, 9.620097, 0.0029352135, 0.033121806),
+        ]
+        # fmt: on
+        scheduler = Scheduler(
+            FSRS7_DEFAULT_PARAMETERS, 0.85, (), (), enable_fuzzing=False
+        )
+        self._check_rust_history(scheduler, history)
+
+    def _check_rust_history(self, scheduler, history):
+        retention = scheduler.desired_retention
+        assert Scheduler.from_json(scheduler.to_json()) == scheduler
+        card = Card(card_id=1)
+        now = self.start
+        for grade, seconds, r, slow, fast, difficulty, s90, interval in history:
+            now += timedelta(seconds=seconds)
+            assert scheduler.get_card_retrievability(card, now) == pytest.approx(
+                r, abs=1e-6
+            )
+            card, _ = scheduler.review_card(card, Rating(grade), now)
+            assert card.model_version == 7
+            assert (
+                card.stability_internal,
+                card.stability_fast,
+                card.difficulty,
+                card.stability,
+            ) == pytest.approx((slow, fast, difficulty, s90), rel=1e-5)
+            assert card._memory is not None and scheduler._fsrs7 is not None
+            raw = Curve(scheduler._fsrs7, card._memory).interval(retention)
+            # At 97% the flat fast curve amplifies Rust f32 rounding.
+            assert raw == pytest.approx(
+                interval, rel=3e-4 if retention == 0.97 else 1e-5, abs=0
+            )
+            expected = (
+                max(1, int(interval * 86400))
+                if interval < 1
+                else round(interval) * 86400
+            )
+            assert (card.due - now).total_seconds() == pytest.approx(expected, abs=1)
+            assert card == Card.from_json(card.to_json())
+
+    def test_learning_ahead(self):
+        scheduler = Scheduler(FSRS7_DEFAULT_PARAMETERS)
+        card, _ = scheduler.review_card(Card(card_id=1), Rating.Again, self.start)
+        assert card.due == self.start + timedelta(minutes=1)
+        assert card.stability == pytest.approx(3.307 / 86400, rel=1e-4)
+        now = self.start + timedelta(seconds=1)
+        good, _ = scheduler.review_card(card, Rating.Good, now)
+        easy, _ = scheduler.review_card(card, Rating.Easy, now)
+        assert good.due == now + timedelta(minutes=10)
+        assert easy.due == now + timedelta(seconds=104)
+        assert easy.state == State.Learning and easy.step is None
+        assert easy.stability_fast is not None and easy.stability_internal is not None
+        assert easy.stability_fast > easy.stability_internal
+        restored = Card.from_json(easy.to_json())
+        assert restored == easy
+        again, _ = scheduler.review_card(restored, Rating.Again, easy.due)
+        assert again.step == 0 and again.due == easy.due + timedelta(minutes=1)
+        assert card.step == 0
+
+    @pytest.mark.parametrize("seconds", [0, 1, 43200, 86399, 86400, 172800])
+    @pytest.mark.parametrize("state", [State.Learning, State.Relearning])
+    def test_interval_boundary(self, monkeypatch, seconds, state):
+        scheduler = Scheduler(
+            FSRS7_DEFAULT_PARAMETERS, desired_retention=0.8, maximum_interval=1
+        )
+        card, _ = scheduler.review_card(Card(card_id=1), Rating.Again, self.start)
+        card.state = state
+        monkeypatch.setattr(
+            Curve,
+            "interval",
+            lambda self, retention: seconds / 86400 if retention == 0.8 else 1.0,
+        )
+        reviewed, _ = scheduler.review_card(card, Rating.Easy, self.start)
+        assert reviewed.step is None
+        assert reviewed.state == (state if seconds < 86400 else State.Review)
+        assert reviewed.due == self.start + timedelta(
+            seconds=min(86400, max(seconds, 1))
+        )
+
+    @pytest.mark.parametrize("retention", [0.7, 0.9, 0.999, 0.9999])
+    def test_replay(self, retention):
+        scheduler = Scheduler(FSRS7_DEFAULT_PARAMETERS, retention, enable_fuzzing=False)
+        card = Card(card_id=1)
+        logs = []
+        now = self.start
+        for rating, delay in [
+            (1, 0),
+            (4, 1),
+            (2, 0),
+            (3, 90),
+            (1, 86400),
+            (3, 1),
+            (4, 60),
+        ]:
+            now += timedelta(seconds=delay)
+            card, log = scheduler.review_card(card, Rating(rating), now)
+            logs.append(log)
+            assert scheduler.reschedule_card(card, logs) == card
+        with pytest.raises(ValueError):
+            scheduler.review_card(card, Rating.Again, self.start)
+        with pytest.raises(ValueError):
+            scheduler.reschedule_card(Card(card_id=2), logs)
+
+    def test_model_selection_and_migration(self):
+        six, seven = Scheduler(), Scheduler(FSRS7_DEFAULT_PARAMETERS)
+        assert six.model_version == 6 and six.parameters == FSRS6_DEFAULT_PARAMETERS
+        assert seven.model_version == 7
+        old, log = six.review_card(Card(card_id=1), Rating.Good, self.start)
+        assert old.stability_internal == old.stability and old.stability_fast is None
+        assert set(old.to_dict()) == {
+            "card_id",
+            "state",
+            "step",
+            "stability",
+            "difficulty",
+            "due",
+            "last_review",
+        }
+        migrated = seven.migrate_card(Card.from_json(old.to_json()))
+        assert (
+            migrated.stability == old.stability
+            and migrated.difficulty == old.difficulty
+        )
+        assert migrated.stability_internal is not None and old.stability is not None
+        assert migrated.stability_fast == pytest.approx(
+            0.8 * migrated.stability_internal
+        )
+        target = self.start + timedelta(days=old.stability)
+        assert seven.get_card_retrievability(migrated, target) == pytest.approx(0.9)
+        assert six.migrate_card(migrated) == old
+        replayed = seven.reschedule_card(old, [log])
+        assert replayed.stability == pytest.approx(4.77772, rel=1e-5)
+        for scheduler, card in [(six, migrated), (seven, old)]:
+            with pytest.raises(ValueError, match="migrate_card"):
+                scheduler.get_card_retrievability(card)
+            with pytest.raises(ValueError, match="migrate_card"):
+                scheduler.review_card(card, Rating.Good)
+        for key in [
+            "stability_internal",
+            "stability_fast",
+            "model_version",
+            "difficulty",
+            "stability",
+        ]:
+            data = json.loads(migrated.to_json())
+            data[key] = None
+            with pytest.raises(ValueError):
+                Card.from_json(json.dumps(data))
+
+    def test_change_weights(self):
+        old = Scheduler(FSRS7_DEFAULT_PARAMETERS)
+        first, _ = old.review_card(Card(card_id=1), Rating.Again, self.start)
+        card, _ = old.review_card(first, Rating.Easy, self.start + timedelta(seconds=1))
+        params = list(FSRS7_DEFAULT_PARAMETERS)
+        params[24] = 0.09
+        new = Scheduler(params)
+        migrated = new.migrate_card(card)
+        assert card.stability is not None and migrated.last_review is not None
+        assert migrated.stability == card.stability
+        assert migrated.due == card.due
+        assert migrated._memory is not None and card._memory is not None
+        assert migrated._memory.fast / migrated._memory.slow == pytest.approx(
+            card._memory.fast / card._memory.slow
+        )
+        when = migrated.last_review + timedelta(days=card.stability)
+        assert new.get_card_retrievability(migrated, when) == pytest.approx(0.9)
+
+    @pytest.mark.parametrize(
+        "index,value", [(1, 0.01), (4, float("nan")), (25, 0.95), (33, 1)]
+    )
+    def test_parameters(self, index, value):
+        params = list(FSRS7_DEFAULT_PARAMETERS)
+        params[index] = value
+        with pytest.raises(ValueError):
+            Scheduler(params)
+
+    def test_retention_limits(self):
+        with pytest.raises(ValueError):
+            Scheduler(FSRS7_DEFAULT_PARAMETERS, desired_retention=0)
+        # Even at the model's upper time bound the target is unreachable.
+        scheduler = Scheduler(
+            FSRS7_DEFAULT_PARAMETERS, desired_retention=0.01, enable_fuzzing=False
+        )
+        card, _ = scheduler.review_card(Card(card_id=1), Rating.Easy, self.start)
+        assert card.due == self.start + timedelta(days=36500)
+        with pytest.raises(ValueError, match="UTC"):
+            scheduler.get_card_retrievability(card, self.start.replace(tzinfo=None))
+
+    def test_migration_limits(self):
+        six, seven = Scheduler(), Scheduler(FSRS7_DEFAULT_PARAMETERS)
+        new = Card(card_id=1)
+        assert seven.migrate_card(new) == new
+        with pytest.raises(ValueError, match="difficulty"):
+            seven.migrate_card(Card(stability=1, card_id=1))
+        with pytest.raises(ValueError, match="preserve S90"):
+            seven.migrate_card(Card(stability=1e-20, difficulty=5, card_id=1))
+
+        first, _ = seven.review_card(new, Rating.Again, self.start)
+        easy, _ = seven.review_card(
+            first, Rating.Easy, self.start + timedelta(seconds=1)
+        )
+        migrated = six.migrate_card(easy)
+        assert migrated.state == State.Review and migrated.step is None
+        assert migrated.due == easy.due and migrated.stability == easy.stability
+        assert (
+            six.get_card_retrievability(migrated, self.start + timedelta(days=2)) < 0.9
+        )
+
+    @pytest.mark.parametrize("invalid", [0, 5])
+    def test_invalid_review(self, invalid):
+        scheduler = Scheduler(FSRS7_DEFAULT_PARAMETERS)
+        card = Card(card_id=1)
+        with pytest.raises(ValueError, match="rating"):
+            scheduler.review_card(card, invalid, self.start)
+        card.state = invalid
+        with pytest.raises(ValueError, match="card state"):
+            scheduler.review_card(card, Rating.Good, self.start)

@@ -202,12 +202,35 @@ class TestOptimizer:
         )
         assert optimal_retention_parameters_2 != optimal_retention_optimal_parameters
 
-    def test_optimal_retention_zero_review_logs(self):
-        # can't compute optimal retention with zero review logs
-        zero_revlogs = []
-        optimizer = Optimizer(zero_revlogs)
-        with pytest.raises(ValueError):
-            _ = optimizer.compute_optimal_retention(parameters=DEFAULT_PARAMETERS)
+    @pytest.mark.parametrize(
+        ("ratings", "message"),
+        [
+            pytest.param((), "at least 512", id="zero-review-logs"),
+            pytest.param(
+                (Rating.Good,), "Hard, Good, or Easy", id="first-reviews-only"
+            ),
+            pytest.param(
+                (Rating.Good, Rating.Again),
+                "Hard, Good, or Easy",
+                id="again-only-on-repeat",
+            ),
+        ],
+    )
+    def test_optimal_retention_without_successful_repeats(self, ratings, message):
+        start = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        logs = [
+            ReviewLog(
+                card_id=card_id,
+                rating=rating,
+                review_datetime=start + timedelta(days=day),
+                review_duration=1000,
+            )
+            for card_id in range(512)
+            for day, rating in enumerate(ratings)
+        ]
+
+        with pytest.raises(ValueError, match=message):
+            Optimizer(logs).compute_optimal_retention(parameters=DEFAULT_PARAMETERS)
 
     def test_optimal_retention_few_review_logs(self):
         review_logs = get_revlogs()
